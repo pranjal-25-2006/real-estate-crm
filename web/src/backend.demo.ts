@@ -55,6 +55,8 @@ export const backend: Backend = {
   me: async () => me,
   login: async () => {},
   logout: async () => {},
+  visitors: async () => null,
+  visit: async () => {},
   people,
   become: (next) => (me = next),
   async saver() {

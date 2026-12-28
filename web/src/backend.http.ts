@@ -1,5 +1,5 @@
 import type { Member } from '../../shared/types.ts';
-import { readJson, type Backend } from './backend.ts';
+import { readJson, type Backend, type Visitor } from './backend.ts';
 
 const request = (method: string, path: string, body?: unknown) =>
   fetch(`/api${path}`, {
@@ -22,6 +22,13 @@ export const backend: Backend = {
   },
   async logout() {
     await readJson(await request('POST', '/logout'));
+  },
+  async visitors() {
+    const response = await request('GET', '/public/demo');
+    return response.ok ? readJson<Visitor[]>(response) : null;
+  },
+  async visit(email) {
+    await readJson(await request('POST', '/public/demo', { email }));
   },
   people: [],
   become() {},

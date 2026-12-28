@@ -14,6 +14,8 @@ const COOKIE = 'plotline_session';
 const SESSION_LENGTH = 7 * DAY;
 const MAX_FAILURES = 5;
 const LOCKOUT = 5 * 60_000;
+const MAX_VISITS = 30;
+const HOUR = 60 * 60_000;
 
 const hashPassword = (password: string, salt: string) =>
   promisify<string, string, number, Buffer>(scrypt)(password, salt, 64);
@@ -143,6 +145,40 @@ export class Auth {
       path: '/',
       maxAge: SESSION_LENGTH / 1000,
     });
+  }
+
+  /** For a public demo: visitors pick a person instead of signing in. `prepare` runs first, to replace yesterday's data. */
+  demoRoutes(prepare: () => Promise<void>, address: (c: Context) => string) {
+    const app = new Hono();
+    const visits = new Map<string, { count: number; until: number }>();
+    const people = () =>
+      this.sql.query(
+        `SELECT email, u.name, role FROM plotline.users u LEFT JOIN plotline.agents a ON a.id = u.agent_id
+         WHERE email LIKE '%@plotline.test' AND coalesce(a.active, true)
+         ORDER BY role DESC, u.agent_id LIMIT 3`,
+      );
+    app.onError(sendError);
+    app.get('/public/demo', async (c) => c.json(await people()));
+    app.post('/public/demo', async (c) => {
+      const { email } = await body(c, z.object({ email: z.string().max(200) }));
+      const from = address(c);
+      const visit = visits.get(from);
+      const count = visit && visit.until > this.now() ? visit.count + 1 : 1;
+      if (count > MAX_VISITS)
+        throw new DomainError(429, 'Too many visits from this address. Try again in an hour.');
+      if (visits.size > 10_000) visits.clear();
+      visits.set(from, { count, until: count === 1 ? this.now() + HOUR : visit!.until });
+      await prepare();
+      if (!(await people()).some((p) => p.email === email))
+        throw new DomainError(404, 'That person is no longer here. Choose someone else.');
+      await this.startSession(c, email);
+      return c.json({ ok: true });
+    });
+    // Everyone shares these accounts, so nobody may change how they are reached.
+    app.on(['POST'], ['/password', '/team/:agentId/password'], () => {
+      throw new DomainError(403, 'Passwords are turned off in the public demo.');
+    });
+    return app;
   }
 
   routes(db: Database) {

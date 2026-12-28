@@ -1,5 +1,11 @@
 import type { Me, Member } from '../../shared/types.ts';
 
+export interface Visitor {
+  email: string;
+  name: string;
+  role: Me['role'];
+}
+
 export interface Backend {
   /** True when everything runs in this browser and there is nothing to sign in to. */
   demo: boolean;
@@ -7,6 +13,9 @@ export interface Backend {
   me(): Promise<Me | Member | null>;
   login(email: string, password: string): Promise<void>;
   logout(): Promise<void>;
+  /** Public demo only: who a visitor may walk in as, or null where people sign in with a password. */
+  visitors(): Promise<Visitor[] | null>;
+  visit(email: string): Promise<void>;
   /** Demo only: the people you can look through the eyes of. */
   people: Me[];
   become(me: Me): void;

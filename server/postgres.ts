@@ -12,7 +12,7 @@ const WRITE_LOCK = 7_051_996;
 const snake = (key: string) => key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
 const camel = (key: string) => key.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
 const isTime = (column: string) => column === 'at' || column.endsWith('_at');
-const name = (table: TableName) => `plotline.${snake(table)}`;
+export const tableName = (table: TableName) => `plotline.${snake(table)}`;
 
 const encode = (row: object) =>
   Object.fromEntries(Object.entries(row).map(([k, v]) => [snake(k), v]));
@@ -90,7 +90,7 @@ export class PostgresDatabase implements Database {
         const result = work(copy);
         for (const t of [...TABLES].reverse()) {
           const ids = [...copy.removed.get(t)!];
-          if (ids.length) await sql.query(`DELETE FROM ${name(t)} WHERE id = ANY($1)`, [ids]);
+          if (ids.length) await sql.query(`DELETE FROM ${tableName(t)} WHERE id = ANY($1)`, [ids]);
         }
         for (const t of TABLES) await save(sql, t, [...copy.changed.get(t)!.values()]);
         return result;
@@ -120,7 +120,7 @@ async function fetchAll(sql: Pick<Sql, 'query'>, activities: Activities) {
     log = 'SELECT * FROM plotline.activities WHERE lead_id = $1';
   }
   const columns = TABLES.map((t) => {
-    const source = t === 'activities' ? `(${log})` : name(t);
+    const source = t === 'activities' ? `(${log})` : tableName(t);
     return `(SELECT coalesce(json_agg(r), '[]') FROM ${source} r) AS "${t}"`;
   });
   const [row] = await sql.query(`SELECT ${columns.join(', ')}`, params);
@@ -137,8 +137,8 @@ async function save(sql: Pick<Sql, 'query'>, table: TableName, rows: object[]) {
     .filter((c) => c !== 'id')
     .map((c) => `${c} = excluded.${c}`);
   await sql.query(
-    `INSERT INTO ${name(table)}
-     SELECT * FROM json_populate_recordset(NULL::${name(table)}, $1)
+    `INSERT INTO ${tableName(table)}
+     SELECT * FROM json_populate_recordset(NULL::${tableName(table)}, $1)
      ON CONFLICT (id) DO UPDATE SET ${updates}`,
     [JSON.stringify(data)],
   );

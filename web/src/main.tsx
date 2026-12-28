@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { backend } from '#backend';
 import type { Me } from '../../shared/types.ts';
+import type { Visitor } from './backend.ts';
 import { CrmProvider, useCrm } from './crm.tsx';
 import { Dialogs } from './dialogs.tsx';
 import { Icon, type IconName } from './icons.tsx';
@@ -253,6 +254,18 @@ function SignIn({ done }: { done: () => void }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [problem, setProblem] = useState('');
+  const [visitors, setVisitors] = useState<Visitor[] | null | undefined>(undefined);
+  const [entering, setEntering] = useState(false);
+  useEffect(() => {
+    backend.visitors().then(setVisitors, () => setVisitors(null));
+  }, []);
+  const enter = (who: Visitor) => {
+    setEntering(true);
+    backend.visit(who.email).then(done, (error: Error) => {
+      setProblem(error.message);
+      setEntering(false);
+    });
+  };
   const submit = (e: FormEvent) => {
     e.preventDefault();
     backend.login(email, password).then(done, (error: Error) => setProblem(error.message));
@@ -263,39 +276,78 @@ function SignIn({ done }: { done: () => void }) {
         <Skyline />
         <p>Every lit window is a home your team has sold.</p>
       </div>
-      <form onSubmit={submit}>
-        <Logo />
-        <h1>Welcome back</h1>
-        <label className="field">
-          <span>Email</span>
-          <input
-            id="email"
-            type="email"
-            autoComplete="username"
-            required
-            autoFocus
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-          />
-        </label>
-        <label className="field">
-          <span>Password</span>
-          <input
-            id="password"
-            type="password"
-            autoComplete="current-password"
-            required
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-          />
-        </label>
-        {problem && (
-          <p className="problem" role="alert">
-            {problem}
-          </p>
-        )}
-        <button className="primary">Sign in</button>
-      </form>
+      {visitors && (
+        <section>
+          <Logo />
+          <h1>Step into the agency</h1>
+          <p>Choose who you want to be. No password needed.</p>
+          {visitors.map((v) => (
+            <button
+              type="button"
+              className="visitor"
+              key={v.email}
+              disabled={entering}
+              onClick={() => enter(v)}
+            >
+              <Avatar name={v.name} size={44} />
+              <span>
+                <b>{v.name}</b>
+                <small>
+                  {v.role === 'manager'
+                    ? 'Manager. Sees the whole team, prices and payments'
+                    : 'Agent. Sees only their own leads and visits'}
+                </small>
+              </span>
+            </button>
+          ))}
+          {problem && (
+            <p className="problem" role="alert">
+              {problem}
+            </p>
+          )}
+          <small>
+            {entering
+              ? 'Opening the CRM'
+              : 'The agency, buyers and prices are invented. All visitors share this demo and it starts over each day, so please don’t add real names or numbers.'}
+          </small>
+          <a href="#enquire">See the page where buyers enquire</a>
+        </section>
+      )}
+      {visitors === null && (
+        <form onSubmit={submit}>
+          <Logo />
+          <h1>Welcome back</h1>
+          <label className="field">
+            <span>Email</span>
+            <input
+              id="email"
+              type="email"
+              autoComplete="username"
+              required
+              autoFocus
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span>Password</span>
+            <input
+              id="password"
+              type="password"
+              autoComplete="current-password"
+              required
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+          </label>
+          {problem && (
+            <p className="problem" role="alert">
+              {problem}
+            </p>
+          )}
+          <button className="primary">Sign in</button>
+        </form>
+      )}
     </div>
   );
 }

@@ -174,4 +174,23 @@ describe('sign-in and permissions', () => {
     expect(res.status).toBe(409);
     expect(await res.text()).not.toContain(other.name);
   });
+
+  it('lets visitors of a public demo pick a person, with no passwords to use or change', async () => {
+    let prepared = 0;
+    app = createApp(db, new Auth(sql, { secureCookie: true, now: () => now }), () => now, {
+      prepare: async () => void prepared++,
+      address: () => '1',
+    });
+    const people = (await (await call('GET', '/public/demo')).json()) as { email: string }[];
+    expect(people.map((p) => p.email)).toContain('manager@plotline.test');
+    expect((await call('POST', '/public/demo', '', { email: 'x@y.z' })).status).toBe(404);
+    const res = await call('POST', '/public/demo', '', { email: 'manager@plotline.test' });
+    const cookie = res.headers.get('set-cookie') ?? '';
+    expect(cookie).toMatch(/Secure/);
+    expect(prepared).toBe(2);
+    const me = cookie.split(';')[0];
+    expect((await call('GET', '/snapshot', me)).status).toBe(200);
+    const change = { current: 'secret', password: 'a new password' };
+    expect((await call('POST', '/password', me, change)).status).toBe(403);
+  });
 });
