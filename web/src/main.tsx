@@ -4,25 +4,41 @@ import { backend } from '#backend';
 import type { Me } from '../../shared/types.ts';
 import { CrmProvider, useCrm } from './crm.tsx';
 import { Dialogs } from './dialogs.tsx';
+import { Icon, type IconName } from './icons.tsx';
 import { Search } from './search.tsx';
+import { Skyline } from './skyline.tsx';
 import './styles.css';
-import { Select } from './ui.tsx';
+import { Avatar, Select } from './ui.tsx';
 import { Analytics } from './views/analytics.tsx';
+import { Dashboard } from './views/dashboard.tsx';
+import { Enquire } from './views/enquire.tsx';
 import { FollowUps } from './views/follow-ups.tsx';
 import { Leads } from './views/leads.tsx';
+import { Payments } from './views/payments.tsx';
 import { Pipeline } from './views/pipeline.tsx';
 import { Properties } from './views/properties.tsx';
-import { Today } from './views/today.tsx';
+import { Team } from './views/team.tsx';
 import { Visits } from './views/visits.tsx';
 
-const VIEWS = [
-  { id: 'today', label: 'Today', View: Today },
-  { id: 'properties', label: 'Properties', View: Properties },
-  { id: 'leads', label: 'Leads', View: Leads },
-  { id: 'pipeline', label: 'Pipeline', View: Pipeline },
-  { id: 'visits', label: 'Site visits', View: Visits },
-  { id: 'follow-ups', label: 'Follow-ups', View: FollowUps },
-  { id: 'analytics', label: 'Analytics', View: Analytics },
+interface Page {
+  id: string;
+  label: string;
+  icon: IconName;
+  View: () => React.ReactNode;
+  managers?: boolean;
+}
+const SELL: Page[] = [
+  { id: 'dashboard', label: 'Dashboard', icon: 'dashboard', View: Dashboard },
+  { id: 'leads', label: 'Leads', icon: 'leads', View: Leads },
+  { id: 'pipeline', label: 'Pipeline', icon: 'pipeline', View: Pipeline },
+  { id: 'visits', label: 'Site visits', icon: 'visits', View: Visits },
+  { id: 'follow-ups', label: 'Follow-ups', icon: 'followups', View: FollowUps },
+];
+const MANAGE: Page[] = [
+  { id: 'properties', label: 'Properties', icon: 'properties', View: Properties },
+  { id: 'payments', label: 'Payments', icon: 'payments', View: Payments },
+  { id: 'analytics', label: 'Analytics', icon: 'analytics', View: Analytics },
+  { id: 'team', label: 'Team', icon: 'team', View: Team, managers: true },
 ];
 
 function useHash() {
@@ -36,6 +52,7 @@ function useHash() {
 }
 
 function App() {
+  const hash = useHash();
   const [me, setMe] = useState<Me | null | undefined>(undefined);
   const [problem, setProblem] = useState('');
   const load = useCallback(() => {
@@ -44,26 +61,26 @@ function App() {
   const signedOut = useCallback(() => setMe(null), []);
   useEffect(load, [load]);
 
+  if (hash === 'enquire') return <Enquire />;
   if (problem) return <p className="loading">{problem}</p>;
   if (me === undefined) return <p className="loading">Loading the CRM</p>;
   if (me === null) return <SignIn done={load} />;
   return (
     <CrmProvider key={me.name} me={me} signedOut={signedOut}>
-      <Shell change={setMe} signedOut={signedOut} />
+      <Shell hash={hash} change={setMe} signedOut={signedOut} />
     </CrmProvider>
   );
 }
 
 const Logo = () => (
   <span className="logo">
-    <svg viewBox="0 0 28 28" width="28" height="28" aria-hidden="true">
+    <svg viewBox="0 0 32 32" width="34" height="34" aria-hidden="true">
+      <rect width="32" height="32" rx="9" fill="var(--coral)" />
+      <path d="M8 25V13l6-3v15M14 25V7l10 4v14" fill="#fff" fillOpacity="0.95" />
       <path
-        d="M3 25V11l11-8 11 8v14h-8v-8h-6v8z"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2.4"
+        d="M17 13h1.8v2H17zM20.5 14h1.8v2h-1.8zM17 18h1.8v2H17zM20.5 18.5h1.8v2h-1.8z"
+        fill="var(--coral)"
       />
-      <path d="M3 25h22" stroke="var(--sun)" strokeWidth="3" />
     </svg>
     Plotline
   </span>
@@ -76,71 +93,113 @@ const raise = (el: HTMLElement | null) => {
   el.showPopover();
 };
 
-function Shell(props: { change: (me: Me) => void; signedOut: () => void }) {
-  const { me, now, agents, agentId, setAgentId, followUps, visits, open, toast, dismiss } =
-    useCrm();
-  const hash = useHash();
-  const current = VIEWS.find((v) => v.id === hash) ?? VIEWS[0];
-  // On a phone the menu scrolls sideways, so bring the current page's link into view.
+function Shell(props: { hash: string; change: (me: Me) => void; signedOut: () => void }) {
+  const crm = useCrm();
+  const {
+    me,
+    now,
+    agents,
+    agentId,
+    setAgentId,
+    followUps,
+    visits,
+    payments,
+    open,
+    toast,
+    dismiss,
+  } = crm;
+  const [menu, setMenu] = useState(false);
+  const visible = [...SELL, ...MANAGE].filter((p) => !p.managers || me.role === 'manager');
+  const current = visible.find((p) => p.id === props.hash) ?? visible[0];
   useEffect(() => {
-    document
-      .querySelector('nav [aria-current]')
-      ?.scrollIntoView({ block: 'nearest', inline: 'center' });
+    setMenu(false);
     scrollTo(0, 0);
   }, [current]);
-  const late = followUps.filter((f) => !f.doneAt && Date.parse(f.dueAt) < now).length;
-  const unclosed = visits.filter((v) => v.status === 'Scheduled' && Date.parse(v.at) < now).length;
-  const badge: Record<string, number> = { 'follow-ups': late, visits: unclosed };
+
+  const past = (at: string) => Date.parse(at) < now;
+  const badge: Record<string, number> = {
+    'follow-ups': followUps.filter((f) => !f.doneAt && past(f.dueAt)).length,
+    visits: visits.filter((v) => v.status === 'Scheduled' && past(v.at)).length,
+    payments: payments.filter((p) => !p.paidAt && past(p.dueAt)).length,
+  };
+  const links = (pages: Page[]) =>
+    pages
+      .filter((p) => visible.includes(p))
+      .map((p) => (
+        <a key={p.id} href={`#${p.id}`} aria-current={p === current ? 'page' : undefined}>
+          <Icon name={p.icon} />
+          {p.label}
+          {!!badge[p.id] && <b title="Need attention">{badge[p.id]}</b>}
+        </a>
+      ));
 
   return (
     <div className="shell">
-      <aside>
-        <Logo />
+      <aside className={menu ? 'open' : ''}>
+        <div className="brand">
+          <Logo />
+          <button
+            type="button"
+            className="round menu"
+            aria-label="Menu"
+            aria-expanded={menu}
+            onClick={() => setMenu(!menu)}
+          >
+            <Icon name={menu ? 'close' : 'menu'} />
+          </button>
+        </div>
         <nav aria-label="Main">
-          {VIEWS.map((v) => (
-            <a key={v.id} href={`#${v.id}`} aria-current={v === current ? 'page' : undefined}>
-              {v.label}
-              {!!badge[v.id] && <b title="Overdue">{badge[v.id]}</b>}
-            </a>
-          ))}
+          <span>Sell</span>
+          {links(SELL)}
+          <span>Manage</span>
+          {links(MANAGE)}
         </nav>
-        <FloorPlan />
+        <a className="site" href="#enquire">
+          <Icon name="globe" />
+          Enquiry page
+        </a>
         <div className="who">
-          {backend.demo ? (
-            <>
-              <label htmlFor="viewing-as">Viewing as</label>
-              <Select
-                id="viewing-as"
-                value={me.name}
-                options={backend.people.map((p) => ({
-                  value: p.name,
-                  label: `${p.name} (${p.role})`,
-                }))}
-                onChange={(name) => {
-                  const next = backend.people.find((p) => p.name === name)!;
-                  backend.become(next);
-                  props.change(next);
-                }}
-              />
-              <button type="button" className="link" onClick={backend.reset}>
-                Reset demo data
-              </button>
-            </>
-          ) : (
-            <>
-              <span>
-                {me.name}, {me.role}
-              </span>
-              <button
-                type="button"
-                className="link"
-                onClick={() => backend.logout().then(props.signedOut, props.signedOut)}
-              >
-                Sign out
-              </button>
-            </>
+          <Avatar name={me.name} size={40} />
+          <div>
+            <b>{me.name}</b>
+            <span>{me.role === 'manager' ? 'Sales manager' : 'Sales agent'}</span>
+          </div>
+          {!backend.demo && (
+            <button
+              type="button"
+              className="round"
+              aria-label="Sign out"
+              onClick={() => backend.logout().then(props.signedOut, props.signedOut)}
+            >
+              <Icon name="exit" />
+            </button>
           )}
         </div>
+        {backend.demo ? (
+          <div className="demo">
+            <label htmlFor="viewing-as">Viewing as</label>
+            <Select
+              id="viewing-as"
+              value={me.name}
+              options={backend.people.map((p) => ({
+                value: p.name,
+                label: `${p.name} (${p.role})`,
+              }))}
+              onChange={(name) => {
+                const next = backend.people.find((p) => p.name === name)!;
+                backend.become(next);
+                props.change(next);
+              }}
+            />
+            <button type="button" className="link" onClick={backend.reset}>
+              Reset demo data
+            </button>
+          </div>
+        ) : (
+          <button type="button" className="link change" onClick={() => open({ kind: 'password' })}>
+            Change password
+          </button>
+        )}
       </aside>
       <main>
         <div className="bar">
@@ -152,12 +211,13 @@ function Shell(props: { change: (me: Me) => void; signedOut: () => void }) {
               value={agentId}
               options={[
                 { value: '', label: 'Whole team' },
-                ...agents.map((a) => ({ value: a.id, label: a.name })),
+                ...agents.filter((a) => a.active).map((a) => ({ value: a.id, label: a.name })),
               ]}
               onChange={setAgentId}
             />
           )}
           <button type="button" className="primary" onClick={() => open({ kind: 'leadForm' })}>
+            <Icon name="plus" />
             Add lead
           </button>
         </div>
@@ -189,14 +249,6 @@ function Shell(props: { change: (me: Me) => void; signedOut: () => void }) {
   );
 }
 
-const FloorPlan = () => (
-  <svg className="plan" viewBox="0 0 200 150" aria-hidden="true">
-    <path d="M10 10h180v130H10zM10 80h50m20 0h40V10m0 40h0M120 80v20m0 22v18M120 60h30m22 0h18M60 80v60" />
-    <path d="M60 80a20 20 0 0 1 20 20M80 80v20M150 60a22 22 0 0 1 22-22M172 60V38M120 100a22 22 0 0 0 22 22M120 122h22" />
-    <path d="M20 20h34v24H20zM136 112m36 0h12v22h-34v-10M72 128h36v6H72zM22 94h22v36H22z" />
-  </svg>
-);
-
 function SignIn({ done }: { done: () => void }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -207,10 +259,13 @@ function SignIn({ done }: { done: () => void }) {
   };
   return (
     <div className="sign-in">
-      <FloorPlan />
+      <div className="scene">
+        <Skyline />
+        <p>Every lit window is a home your team has sold.</p>
+      </div>
       <form onSubmit={submit}>
         <Logo />
-        <h1>Sign in</h1>
+        <h1>Welcome back</h1>
         <label className="field">
           <span>Email</span>
           <input

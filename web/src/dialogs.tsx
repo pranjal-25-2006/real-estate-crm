@@ -3,28 +3,38 @@ import { atHour, fromLocalInput, toLocalInput } from '../../shared/time.ts';
 import {
   CHANNELS,
   LOST_REASONS,
+  PAYMENT_MODES,
   PROPERTY_STATUSES,
   PROPERTY_TYPES,
   SOURCES,
   STAGES,
   TIMELINES,
   type Activity,
+  type ImportResult,
+  type PaymentMode,
   type Channel,
   type LostReason,
   type Match,
   type Property,
 } from '../../shared/types.ts';
-import { useCrm, useLoad, type Dialog } from './crm.tsx';
-import { ago, day, describe, fullDate, money, time } from './format.ts';
+import { backend } from '#backend';
+import { Artwork } from './artwork.tsx';
+import { useCrm, useLoad, type Dialog, type MessageKind } from './crm.tsx';
+import { readLeads } from './csv.ts';
+import { Icon } from './icons.tsx';
+import { PaymentActions } from './views/payments.tsx';
+import { ago, day, describe, fullDate, inText, money, plural, time, waNumber } from './format.ts';
 import {
-  Band,
+  Avatar,
   Empty,
   Field,
   Form,
   LeadLink,
   Modal,
   PropertyLink,
+  Score,
   Select,
+  StagePill,
   StatusTag,
 } from './ui.tsx';
 import { FollowUpRow } from './views/follow-ups.tsx';
@@ -46,6 +56,22 @@ function One({ dialog: d }: { dialog: Dialog }) {
       return <PropertyForm id={d.id} />;
     case 'visitForm':
       return <VisitForm {...d} />;
+    case 'visit':
+      return <VisitPanel visitId={d.visitId} />;
+    case 'message':
+      return <Message leadId={d.leadId} about={d.about} />;
+    case 'receive':
+      return <Receive paymentId={d.paymentId} />;
+    case 'import':
+      return <Import />;
+    case 'addAgent':
+      return <AddAgent />;
+    case 'retire':
+      return <Retire agentId={d.agentId} />;
+    case 'resetPassword':
+      return <ResetPassword agentId={d.agentId} />;
+    case 'password':
+      return <ChangePassword />;
     case 'outcome':
       return <Outcome visitId={d.visitId} />;
     case 'followUpForm':
@@ -80,6 +106,7 @@ function LeadPanel({ id }: { id: string }) {
     act,
     visits,
     followUps,
+    payments,
     property,
     agentName,
     me,
@@ -94,6 +121,9 @@ function LeadPanel({ id }: { id: string }) {
       </Modal>
     );
   const closed = lead.stage === 'Booked' || lead.stage === 'Lost';
+  const plan = payments
+    .filter((p) => p.leadId === id)
+    .sort((a, b) => a.dueAt.localeCompare(b.dueAt));
   const tasks = followUps.filter((f) => f.leadId === id && !f.doneAt);
   const ahead = visits.filter((v) => v.leadId === id && v.status === 'Scheduled');
   const remove = () =>
@@ -110,7 +140,11 @@ function LeadPanel({ id }: { id: string }) {
     });
 
   return (
-    <Modal side title={lead.name}>
+    <Modal side title={lead.name} lead={<Avatar name={lead.name} size={52} />}>
+      <div className="tags">
+        <StagePill stage={lead.stage} />
+        {!closed && <Score lead={lead} />}
+      </div>
       <div className="facts">
         <p>
           <a href={`tel:${lead.phone.replace(/\s/g, '')}`}>{lead.phone}</a>
@@ -184,6 +218,10 @@ function LeadPanel({ id }: { id: string }) {
             </button>
           </>
         )}
+        <button type="button" onClick={() => open({ kind: 'message', leadId: id })}>
+          <Icon name="chat" />
+          Message
+        </button>
         <button type="button" onClick={() => open({ kind: 'leadForm', id })}>
           Edit
         </button>
@@ -194,11 +232,39 @@ function LeadPanel({ id }: { id: string }) {
         )}
       </div>
 
+      {!!plan.length && (
+        <section>
+          <h3>Payment plan</h3>
+          <div className="paid" aria-hidden="true">
+            {plan.map((p) => (
+              <i key={p.id} className={p.paidAt ? 'on' : ''} style={{ flexGrow: p.amount }} />
+            ))}
+          </div>
+          <ul className="rows">
+            {plan.map((p) => (
+              <li key={p.id}>
+                <div className="row-main">
+                  <span>
+                    {p.label} <b>{money(p.amount)}</b>
+                  </span>
+                  <small className={!p.paidAt && Date.parse(p.dueAt) < Date.now() ? 'late' : ''}>
+                    {p.paidAt
+                      ? `Received ${fullDate(p.paidAt)}, ${p.mode!.toLowerCase()}${p.reference ? `, ${p.reference}` : ''}`
+                      : `Due ${fullDate(p.dueAt)}`}
+                  </small>
+                </div>
+                <div className="row-actions">
+                  <PaymentActions payment={p} />
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       {!closed && (
         <section>
-          <h3>
-            Score <Band lead={lead} />
-          </h3>
+          <h3>Why this score</h3>
           <ul className="points">
             {lead.score.reasons.map((r) => (
               <li key={r.label}>
@@ -359,9 +425,11 @@ function PropertyPanel({ id }: { id: string }) {
   const free = p.status === 'Available' || p.status === 'On hold';
   return (
     <Modal side title={p.code}>
-      <p>
+      <figure>
+        <Artwork property={p} />
         <StatusTag status={p.status} />
-      </p>
+        <figcaption>Illustration. Your own photos would go here.</figcaption>
+      </figure>
       {buyer && (
         <p className="banner">
           {p.status} to <LeadLink id={buyer.id} /> for {money(buyer.dealValue!)}.
@@ -516,7 +584,7 @@ function LeadForm({ id }: { id?: string }) {
     phone: lead?.phone ?? '',
     email: lead?.email ?? '',
     source: lead?.source ?? SOURCES[0],
-    agentId: lead?.agentId ?? me.agentId ?? (agentId || agents[0].id),
+    agentId: lead?.agentId ?? me.agentId ?? (agentId || agents.find((a) => a.active)?.id || ''),
     min: lead ? toLakh(lead.budgetMin) : '',
     max: lead ? toLakh(lead.budgetMax) : '',
     type: lead?.type ?? PROPERTY_TYPES[0],
@@ -622,7 +690,9 @@ function LeadForm({ id }: { id?: string }) {
             <Select
               id="lf-agent"
               value={f.agentId}
-              options={agents.map((a) => ({ value: a.id, label: a.name }))}
+              options={agents
+                .filter((a) => a.active || a.id === f.agentId)
+                .map((a) => ({ value: a.id, label: a.name }))}
               onChange={set('agentId')}
             />
           </Field>
@@ -867,7 +937,7 @@ function Outcome({ visitId }: { visitId: string }) {
         }
       >
         <p className="wide">
-          {lead(visit.leadId)?.name} at {property(visit.propertyId)?.code}, {day(visit.at)},{' '}
+          {lead(visit.leadId)?.name} at {property(visit.propertyId)?.code}, {inText(day(visit.at))},{' '}
           {time(visit.at)}
         </p>
         <fieldset className="wide">
@@ -1041,6 +1111,537 @@ function Lose({ leadId }: { leadId: string }) {
       >
         <Field label="Why" hint="Planned visits and follow-ups are cleared." wide>
           <Select id="lost-reason" value={reason} options={LOST_REASONS} onChange={setReason} />
+        </Field>
+      </Form>
+    </Modal>
+  );
+}
+
+function VisitPanel({ visitId }: { visitId: string }) {
+  const { visits, property, agentName, open, act, close } = useCrm();
+  const visit = visits.find((v) => v.id === visitId);
+  if (!visit) return null;
+  const p = property(visit.propertyId)!;
+  const waiting = visit.status === 'Scheduled';
+  const ahead = waiting && Date.parse(visit.at) > Date.now();
+  return (
+    <Modal title="Site visit">
+      <div className="sheet">
+        <dl className="details">
+          <div>
+            <dt>Buyer</dt>
+            <dd>
+              <LeadLink id={visit.leadId} />
+            </dd>
+          </div>
+          <div>
+            <dt>Property</dt>
+            <dd>
+              <PropertyLink id={p.id} />, {money(p.price)}
+            </dd>
+          </div>
+          <div>
+            <dt>When</dt>
+            <dd>
+              {day(visit.at)}, {time(visit.at)}
+            </dd>
+          </div>
+          <div>
+            <dt>Agent</dt>
+            <dd>{agentName(visit.agentId)}</dd>
+          </div>
+          {!waiting && (
+            <div>
+              <dt>Outcome</dt>
+              <dd>
+                {visit.status === 'Done' ? `Interest ${visit.interest} of 5` : visit.status}
+                {visit.feedback && `. ${visit.feedback}`}
+              </dd>
+            </div>
+          )}
+        </dl>
+        {waiting && (
+          <div className="actions">
+            {!ahead && (
+              <button
+                type="button"
+                className="primary"
+                onClick={() => open({ kind: 'outcome', visitId })}
+              >
+                Record outcome
+              </button>
+            )}
+            {ahead && (
+              <button
+                type="button"
+                className="primary"
+                onClick={() => open({ kind: 'visitForm', visitId })}
+              >
+                Move
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => open({ kind: 'message', leadId: visit.leadId, about: 'visit' })}
+            >
+              <Icon name="chat" />
+              Send reminder
+            </button>
+            <button
+              type="button"
+              className="quiet"
+              onClick={() =>
+                open({
+                  kind: 'confirm',
+                  title: 'Cancel this visit?',
+                  text: 'The time is freed for the agent. The lead keeps its stage.',
+                  action: 'Cancel visit',
+                  run: async () => {
+                    const ok = await act(
+                      'POST',
+                      `/visits/${visitId}/close`,
+                      { status: 'Cancelled' },
+                      'Visit cancelled',
+                    );
+                    if (ok) close();
+                    return ok;
+                  },
+                })
+              }
+            >
+              Cancel visit
+            </button>
+          </div>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+const MESSAGES: { value: MessageKind; label: string }[] = [
+  { value: 'hello', label: 'First hello' },
+  { value: 'options', label: 'Homes that fit' },
+  { value: 'visit', label: 'Visit reminder' },
+  { value: 'after', label: 'After a visit' },
+  { value: 'payment', label: 'Payment reminder' },
+];
+
+/** Drafts a message from the lead's own details, and hands it to WhatsApp for the agent to send. */
+function Message({ leadId, about }: { leadId: string; about?: MessageKind }) {
+  const { lead: find, me, agentName, visits, payments, property, send, say } = useCrm();
+  const matches = useLoad<Match[]>(`/leads/${leadId}/matches`);
+  const lead = find(leadId)!;
+  const mine = visits.filter((v) => v.leadId === leadId).sort((a, b) => b.at.localeCompare(a.at));
+  const next = mine.find((v) => v.status === 'Scheduled');
+  const last = mine.find((v) => v.status === 'Done');
+  const due = payments
+    .filter((p) => p.leadId === leadId && !p.paidAt)
+    .sort((a, b) => a.dueAt.localeCompare(b.dueAt))[0];
+  const [kind, setKind] = useState<MessageKind>(
+    about ??
+      (due
+        ? 'payment'
+        : next
+          ? 'visit'
+          : last
+            ? 'after'
+            : lead.lastContactAt
+              ? 'options'
+              : 'hello'),
+  );
+  const [edited, setEdited] = useState<string | null>(null);
+
+  const first = lead.name.split(' ')[0];
+  const from = me.agentId ? me.name : agentName(lead.agentId);
+  const wish = `${lead.bhk ? `${lead.bhk} BHK ` : ''}${lead.type.toLowerCase()}`;
+  const homes = (matches ?? []).slice(0, 3).map((m) => {
+    const p = property(m.propertyId)!;
+    return `• ${p.code}, ${p.locality}: ${describe(p)}, ${money(p.price)}`;
+  });
+  const drafts: Record<MessageKind, string | null> = {
+    hello: `Hello ${first}, this is ${from}. Thank you for your interest in a ${wish}. When would be a good time for a short call today?`,
+    options: homes.length
+      ? `Hello ${first}, these are available now and fit what you asked for:\n${homes.join('\n')}\nWould you like to see one this week?\n${from}`
+      : null,
+    visit: next
+      ? `Hello ${first}, a reminder of your visit to ${property(next.propertyId)!.code}, ${property(next.propertyId)!.locality}, on ${fullDate(next.at)} at ${time(next.at)}. I will meet you at the gate. Reply here if you need another time.\n${from}`
+      : null,
+    after: last
+      ? `Hello ${first}, thank you for coming to see ${property(last.propertyId)!.code}. What did you think of it? I am happy to answer questions or show you another home.\n${from}`
+      : null,
+    payment: due
+      ? `Hello ${first}, your “${due.label}” payment of ${money(due.amount)} for ${lead.propertyId ? property(lead.propertyId)!.code : 'your home'} ${Date.parse(due.dueAt) < Date.now() ? 'was' : 'is'} due on ${fullDate(due.dueAt)}. Please let me know once it is sent, or if you need any help.\n${from}`
+      : null,
+  };
+  const options = MESSAGES.filter((m) => drafts[m.value] || m.value === kind);
+  const text = edited ?? drafts[kind] ?? '';
+  return (
+    <Modal title={`Message ${lead.name}`}>
+      <Form
+        action="I sent it, save to history"
+        submit={() =>
+          text.trim()
+            ? send(
+                'POST',
+                `/leads/${leadId}/activities`,
+                { kind: 'WhatsApp', text: text.slice(0, 500) },
+                'Saved to history',
+              )
+            : Promise.resolve('Write a message first.')
+        }
+      >
+        <Field label="Start from" wide>
+          <Select
+            id="mf-kind"
+            value={kind}
+            options={options}
+            onChange={(k) => {
+              setKind(k);
+              setEdited(null);
+            }}
+          />
+        </Field>
+        <Field
+          label="Message"
+          hint={`To ${lead.phone}. Change anything you like before sending.`}
+          wide
+        >
+          <textarea
+            id="mf-text"
+            rows={8}
+            value={text}
+            onChange={(e) => setEdited(e.target.value)}
+          />
+        </Field>
+        <div className="actions wide">
+          <a
+            className="button whatsapp"
+            target="_blank"
+            rel="noreferrer"
+            href={`https://wa.me/${waNumber(lead.phone)}?text=${encodeURIComponent(text)}`}
+          >
+            <Icon name="chat" />
+            Open in WhatsApp
+          </a>
+          <button
+            type="button"
+            onClick={() =>
+              navigator.clipboard.writeText(text).then(
+                () => say('Message copied'),
+                () => say('Copying is blocked here. Select the text instead.', true),
+              )
+            }
+          >
+            Copy
+          </button>
+        </div>
+      </Form>
+    </Modal>
+  );
+}
+
+function Receive({ paymentId }: { paymentId: string }) {
+  const { payments, lead, send } = useCrm();
+  const payment = payments.find((p) => p.id === paymentId);
+  const [mode, setMode] = useState<PaymentMode>('Bank transfer');
+  const [reference, setReference] = useState('');
+  if (!payment) return null;
+  return (
+    <Modal title="Record payment">
+      <Form
+        action={`Record ${money(payment.amount)}`}
+        submit={() =>
+          send(
+            'POST',
+            `/payments/${paymentId}/receive`,
+            { mode, reference },
+            `${money(payment.amount)} recorded`,
+          )
+        }
+      >
+        <p className="wide">
+          “{payment.label}” from {lead(payment.leadId)?.name}, due {fullDate(payment.dueAt)}
+        </p>
+        <Field label="Paid by">
+          <Select id="rf-mode" value={mode} options={PAYMENT_MODES} onChange={setMode} />
+        </Field>
+        <Field label="Reference (optional)">
+          <input
+            id="rf-ref"
+            maxLength={60}
+            placeholder="Cheque or transfer number"
+            value={reference}
+            onChange={(e) => setReference(e.target.value)}
+          />
+        </Field>
+      </Form>
+    </Modal>
+  );
+}
+
+function Import() {
+  const { properties, agents, me, agentId, send } = useCrm();
+  const [owner, setOwner] = useState(agentId);
+  const [file, setFile] = useState<ReturnType<typeof readLeads> | null>(null);
+  const [result, setResult] = useState<ImportResult | null>(null);
+  const places = [...new Set(properties.map((p) => p.locality))];
+  if (result)
+    return (
+      <Modal title={`${plural(result.added, 'lead')} added`}>
+        <div className="sheet">
+          <p>
+            {result.skipped.length
+              ? `${plural(result.skipped.length, 'row')} could not be added:`
+              : 'Every row was added, each with a first call planned.'}
+          </p>
+          <ul className="rows">
+            {result.skipped.slice(0, 30).map((s) => (
+              <li key={s.row}>
+                <div className="row-main">
+                  <span>
+                    Row {s.row}
+                    {s.name && `, ${s.name}`}
+                  </span>
+                  <small>{s.reason}</small>
+                </div>
+              </li>
+            ))}
+          </ul>
+          {result.skipped.length > 30 && <p>And {result.skipped.length - 30} more.</p>}
+        </div>
+      </Modal>
+    );
+  return (
+    <Modal title="Import leads">
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          if (!file?.rows.length || file.missing.length) return;
+          const total: ImportResult = { added: 0, skipped: [] };
+          // The server takes 500 rows at a time.
+          for (let i = 0; i < file.rows.length; i += 500) {
+            const rows = file.rows.slice(i, i + 500);
+            let part: ImportResult | undefined;
+            const problem = await send(
+              'POST',
+              '/leads/import',
+              { rows, agentId: owner || undefined },
+              undefined,
+              (r) => (part = r as ImportResult),
+            );
+            if (problem || !part) {
+              total.skipped.push({ row: i + 1, name: '', reason: problem ?? 'No answer' });
+              break;
+            }
+            total.added += part.added;
+            total.skipped.push(...part.skipped.map((s) => ({ ...s, row: s.row + i })));
+          }
+          setResult(total);
+        }}
+      >
+        <div className="fields">
+          <p className="wide">
+            Choose a CSV file from Excel, Google Sheets or a property portal. It needs columns
+            called Name, Phone and Budget. It can also have Email, Source, Type, BHK, Areas and
+            Timeline.
+          </p>
+          <Field label="CSV file" wide>
+            <input
+              id="if-file"
+              type="file"
+              accept=".csv,text/csv"
+              required
+              onChange={async (e) => {
+                const chosen = e.target.files?.[0];
+                setFile(chosen ? readLeads(await chosen.text(), places) : null);
+              }}
+            />
+          </Field>
+          {me.role === 'manager' && (
+            <Field label="Give them to" wide>
+              <Select
+                id="if-owner"
+                value={owner}
+                options={[
+                  { value: '', label: 'Share out evenly' },
+                  ...agents.filter((a) => a.active).map((a) => ({ value: a.id, label: a.name })),
+                ]}
+                onChange={setOwner}
+              />
+            </Field>
+          )}
+          {file && (
+            <p className={file.missing.length ? 'wide late' : 'wide'} role="status">
+              {file.missing.length
+                ? `This file has no ${file.missing.join(' or ')} column.`
+                : `${plural(file.rows.length, 'row')} found${file.rows[0] ? `, starting with ${file.rows[0].name}, ${money(file.rows[0].budgetMax)}` : ''}.`}
+            </p>
+          )}
+        </div>
+        <footer>
+          <button className="primary" disabled={!file?.rows.length || !!file.missing.length}>
+            Import {file && !file.missing.length ? plural(file.rows.length, 'lead') : 'leads'}
+          </button>
+        </footer>
+      </form>
+    </Modal>
+  );
+}
+
+function AddAgent() {
+  const { send } = useCrm();
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  return (
+    <Modal title="Add agent">
+      <Form
+        action="Add agent"
+        submit={() =>
+          backend.demo
+            ? send('POST', '/agents', { name }, `${name} added`)
+            : send('POST', '/team', { name, email, password }, `${name} can sign in now`)
+        }
+      >
+        <Field label="Name" wide>
+          <input
+            id="af-name"
+            required
+            maxLength={80}
+            autoFocus
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+          />
+        </Field>
+        {!backend.demo && (
+          <>
+            <Field label="Email" wide>
+              <input
+                id="af-email"
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+              />
+            </Field>
+            <Field
+              label="First password"
+              hint="At least 10 characters. They can change it after signing in."
+              wide
+            >
+              <input
+                id="af-password"
+                type="password"
+                autoComplete="new-password"
+                minLength={10}
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+            </Field>
+          </>
+        )}
+      </Form>
+    </Modal>
+  );
+}
+
+function Retire({ agentId }: { agentId: string }) {
+  const { agents, agentName, leads, send } = useCrm();
+  const others = agents.filter((a) => a.active && a.id !== agentId);
+  const [to, setTo] = useState(others[0]?.id ?? '');
+  const open = leads.filter(
+    (l) => l.agentId === agentId && l.stage !== 'Booked' && l.stage !== 'Lost',
+  );
+  return (
+    <Modal title={`Remove ${agentName(agentId)}?`}>
+      <Form
+        action="Remove agent"
+        danger
+        submit={() =>
+          send('POST', `/agents/${agentId}/retire`, { to }, `${agentName(agentId)} removed`)
+        }
+      >
+        <p className="wide">
+          They can no longer sign in or get leads. Their past bookings stay in the reports.
+        </p>
+        <Field label={`Give their ${plural(open.length, 'open lead')} to`} wide>
+          <Select
+            id="tf-to"
+            value={to}
+            options={others.map((a) => ({ value: a.id, label: a.name }))}
+            onChange={setTo}
+          />
+        </Field>
+      </Form>
+    </Modal>
+  );
+}
+
+function ResetPassword({ agentId }: { agentId: string }) {
+  const { agentName, send } = useCrm();
+  const [password, setPassword] = useState('');
+  return (
+    <Modal title={`New password for ${agentName(agentId)}`}>
+      <Form
+        action="Set password"
+        submit={() => send('POST', `/team/${agentId}/password`, { password }, 'Password changed')}
+      >
+        <Field
+          label="New password"
+          hint="At least 10 characters. They are signed out everywhere."
+          wide
+        >
+          <input
+            id="sf-password"
+            type="password"
+            autoComplete="new-password"
+            minLength={10}
+            required
+            autoFocus
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </Field>
+      </Form>
+    </Modal>
+  );
+}
+
+function ChangePassword() {
+  const { send } = useCrm();
+  const [current, setCurrent] = useState('');
+  const [next, setNext] = useState('');
+  return (
+    <Modal title="Change your password">
+      <Form
+        action="Change password"
+        submit={() => send('POST', '/password', { current, next }, 'Password changed')}
+      >
+        <Field label="Current password" wide>
+          <input
+            id="cp-current"
+            type="password"
+            autoComplete="current-password"
+            required
+            value={current}
+            onChange={(e) => setCurrent(e.target.value)}
+          />
+        </Field>
+        <Field
+          label="New password"
+          hint="At least 10 characters. Other devices are signed out."
+          wide
+        >
+          <input
+            id="cp-next"
+            type="password"
+            autoComplete="new-password"
+            minLength={10}
+            required
+            value={next}
+            onChange={(e) => setNext(e.target.value)}
+          />
         </Field>
       </Form>
     </Modal>

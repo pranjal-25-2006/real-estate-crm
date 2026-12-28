@@ -1,5 +1,5 @@
 import { matchLead } from './rules.ts';
-import { atHour, DAY, HOUR, iso, weekdayOf } from './time.ts';
+import { atHour, DAY, HOUR, iso, startOfDay, weekdayOf } from './time.ts';
 import {
   LOST_REASONS,
   STAGES,
@@ -233,7 +233,7 @@ export function createSeed(now: number): Dataset {
       stageAt: iso(created),
       bookedAt: null,
     };
-    log(lead.id, 'created', `Lead added from ${source.toLowerCase()}`, created);
+    log(lead.id, 'created', `Lead added, source: ${source}`, created);
 
     // How far this lead got. Better sources go further, as they do in life.
     const quality = { Referral: 0.16, 'Walk-in': 0.13, 'Channel partner': 0.05 } as Partial<
@@ -371,7 +371,9 @@ export function createSeed(now: number): Dataset {
       left -= amount;
       const due = Date.parse(lead.bookedAt!) + days * DAY;
       const paid = due + (i ? int(-6, 9) : 0) * DAY;
-      if (paid > now || (i && random() < 0.07)) behind = true;
+      // Only a recent instalment can be late, since older ones have long been chased.
+      const slow = i > 0 && now - due < 80 * DAY && random() < 0.35;
+      if (paid > now || slow) behind = true;
       data.payments.push({
         id: id('y'),
         leadId: lead.id,
@@ -467,6 +469,25 @@ export function createSeed(now: number): Dataset {
       note,
       doneAt: null,
     });
+
+    // Work already ticked off, some of it today.
+    if (lead.stage !== 'New' && random() < 0.7) {
+      const midnight = startOfDay(now);
+      const back = random() < 0.35 ? 0 : int(1, 6);
+      const done = back
+        ? atHour(now, -back, int(10, 18))
+        : midnight + (0.4 + random() * 0.6) * (now - midnight);
+      const [by, what] = pick(notes[lead.stage]!);
+      data.followUps.push({
+        id: id('f'),
+        leadId: lead.id,
+        agentId: lead.agentId,
+        dueAt: iso(done),
+        channel: by,
+        note: what,
+        doneAt: iso(done),
+      });
+    }
   });
 
   return data;

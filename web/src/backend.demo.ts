@@ -1,11 +1,11 @@
-import { createApi } from '../../shared/api.ts';
+import { createApi, createPublicApi } from '../../shared/api.ts';
 import { MemoryDatabase } from '../../shared/database.ts';
 import { createSeed } from '../../shared/seed.ts';
 import { MemoryStore } from '../../shared/store.ts';
 import type { Dataset, Me } from '../../shared/types.ts';
 import type { Backend } from './backend.ts';
 
-const KEY = 'plotline-demo-v1';
+const KEY = 'plotline-demo-v3';
 
 function load(): Dataset {
   try {
@@ -31,12 +31,23 @@ const store = new MemoryStore(seed, (data) => {
     // As above.
   }
 });
-const api = createApi(new MemoryDatabase(store), () => me);
+const db = new MemoryDatabase(store);
+const api = createApi(db, () => me);
+const site = createPublicApi(db);
+
+interface Downloads {
+  save(file: { filename: string; data: string }): Promise<unknown>;
+}
+declare global {
+  interface Window {
+    claude?: { use(name: 'downloads'): Promise<Downloads | null> };
+  }
+}
 
 export const backend: Backend = {
   demo: true,
   request: async (method, path, body) =>
-    api.request(`/api${path}`, {
+    (path.startsWith('/public/') ? site : api).request(`/api${path}`, {
       method,
       headers: { 'content-type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -46,6 +57,11 @@ export const backend: Backend = {
   logout: async () => {},
   people,
   become: (next) => (me = next),
+  async saver() {
+    const downloads = await window.claude?.use('downloads').catch(() => null);
+    if (!downloads) return null;
+    return async (filename, data) => void (await downloads.save({ filename, data }));
+  },
   reset() {
     try {
       localStorage.removeItem(KEY);

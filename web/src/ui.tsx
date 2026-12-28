@@ -1,8 +1,15 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import type { PropertyStatus, ScoredLead } from '../../shared/types.ts';
+import { STAGES, type PropertyStatus, type ScoredLead, type Stage } from '../../shared/types.ts';
+import { Ring } from './charts.tsx';
 import { useCrm } from './crm.tsx';
+import { Icon, type IconName } from './icons.tsx';
 
-export function Modal(props: { title: string; side?: boolean; children: ReactNode }) {
+export function Modal(props: {
+  title: string;
+  side?: boolean;
+  lead?: ReactNode;
+  children: ReactNode;
+}) {
   const { close } = useCrm();
   const ref = useRef<HTMLDialogElement>(null);
   const heading = useId();
@@ -22,9 +29,10 @@ export function Modal(props: { title: string; side?: boolean; children: ReactNod
       }}
     >
       <header>
+        {props.lead}
         <h2 id={heading}>{props.title}</h2>
-        <button type="button" className="quiet" onClick={close}>
-          Close
+        <button type="button" className="round" aria-label="Close" onClick={close}>
+          <Icon name="close" />
         </button>
       </header>
       {props.children}
@@ -136,13 +144,77 @@ export function Segments<T extends string | number>(props: {
   );
 }
 
-export const Band = ({ lead }: { lead: ScoredLead }) => (
+/** One of six calm tints, always the same for the same person. */
+const tint = (name: string) => [...name].reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 997, 7) % 6;
+export const Avatar = ({ name, size = 36 }: { name: string; size?: number }) => (
   <span
-    className={`band ${lead.score.band.toLowerCase()}`}
-    title={`Score ${lead.score.value} of 100`}
+    className={`avatar tint-${tint(name)}`}
+    style={{ width: size, height: size, fontSize: size * 0.38 }}
+    aria-hidden="true"
   >
-    {lead.score.band} {lead.score.value}
+    {name
+      .split(' ')
+      .slice(0, 2)
+      .map((w) => w[0])
+      .join('')}
   </span>
+);
+
+export const Score = ({ lead }: { lead: ScoredLead }) => (
+  <span
+    className={`rating ${lead.score.band.toLowerCase()}`}
+    title={`Score ${lead.score.value} out of 100`}
+  >
+    <Ring value={lead.score.value} size={34}>
+      {lead.score.value}
+    </Ring>
+    {lead.score.band}
+  </span>
+);
+
+export const StagePill = ({ stage }: { stage: Stage }) => (
+  <span className={`pill s-${STAGES.indexOf(stage)}`}>{stage}</span>
+);
+
+/** A panel with a title, an optional explanation and room for a control on the right. */
+export const Card = (props: {
+  title?: ReactNode;
+  note?: ReactNode;
+  side?: ReactNode;
+  className?: string;
+  children: ReactNode;
+}) => (
+  <section className={`card ${props.className ?? ''}`}>
+    {(props.title || props.side) && (
+      <header>
+        <div>
+          <h2>{props.title}</h2>
+          {props.note && <p>{props.note}</p>}
+        </div>
+        {props.side}
+      </header>
+    )}
+    {props.children}
+  </section>
+);
+
+export const Stat = (props: {
+  icon: IconName;
+  label: string;
+  value: ReactNode;
+  note?: ReactNode;
+  tone?: string;
+}) => (
+  <div className="stat">
+    <span className={`chip ${props.tone ?? ''}`}>
+      <Icon name={props.icon} />
+    </span>
+    <div>
+      <span>{props.label}</span>
+      <b>{props.value}</b>
+      {props.note && <small>{props.note}</small>}
+    </div>
+  </div>
 );
 
 export const StatusTag = ({ status }: { status: PropertyStatus }) => (
@@ -170,3 +242,13 @@ export function PropertyLink({ id }: { id: string }) {
 }
 
 export const Empty = ({ children }: { children: ReactNode }) => <p className="empty">{children}</p>;
+
+export const Head = (props: { title: string; note?: ReactNode; children?: ReactNode }) => (
+  <header className="head">
+    <div>
+      <h1>{props.title}</h1>
+      {props.note && <p>{props.note}</p>}
+    </div>
+    {props.children && <div className="filters">{props.children}</div>}
+  </header>
+);

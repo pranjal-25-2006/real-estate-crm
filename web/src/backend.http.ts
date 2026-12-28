@@ -1,4 +1,4 @@
-import type { Me } from '../../shared/types.ts';
+import type { Member } from '../../shared/types.ts';
 import { readJson, type Backend } from './backend.ts';
 
 const request = (method: string, path: string, body?: unknown) =>
@@ -15,7 +15,7 @@ export const backend: Backend = {
   request,
   async me() {
     const response = await request('GET', '/me');
-    return response.status === 401 ? null : readJson<Me>(response);
+    return response.status === 401 ? null : readJson<Member>(response);
   },
   async login(email, password) {
     await readJson(await request('POST', '/login', { email, password }));
@@ -26,4 +26,9 @@ export const backend: Backend = {
   people: [],
   become() {},
   reset() {},
+  saver: async () => async (filename, text) => {
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/csv;charset=utf-8' }));
+    Object.assign(document.createElement('a'), { href: url, download: filename }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
 };

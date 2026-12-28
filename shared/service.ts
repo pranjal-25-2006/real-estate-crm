@@ -132,7 +132,7 @@ export class CrmService {
         return lead && this.mine(lead) && (!agentId || lead.agentId === agentId);
       })
       .sort((a, b) => b.at.localeCompare(a.at))
-      .slice(0, 8);
+      .slice(0, 12);
   }
 
   matchesForLead(leadId: string): Match[] {
@@ -188,7 +188,7 @@ export class CrmService {
         bookedAt: null,
       };
       this.store.put('leads', lead);
-      this.log(lead.id, 'created', `Lead added from ${lead.source.toLowerCase()}`);
+      this.log(lead.id, 'created', `Lead added, source: ${lead.source}`);
       this.addFollowUp(lead, this.now() + HOUR, 'Call', 'First call: confirm budget and timeline');
       return lead;
     });

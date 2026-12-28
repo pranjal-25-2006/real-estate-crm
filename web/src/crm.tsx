@@ -13,6 +13,7 @@ import type {
   Agent,
   FollowUp,
   Me,
+  Payment,
   Project,
   Property,
   ScoredLead,
@@ -22,16 +23,26 @@ import type {
 } from '../../shared/types.ts';
 import { readJson } from './backend.ts';
 
+export type MessageKind = 'hello' | 'options' | 'visit' | 'after' | 'payment';
+
 export type Dialog =
   | { kind: 'lead'; id: string }
   | { kind: 'property'; id: string }
   | { kind: 'leadForm'; id?: string }
   | { kind: 'propertyForm'; id?: string }
   | { kind: 'visitForm'; leadId?: string; propertyId?: string; visitId?: string }
+  | { kind: 'visit'; visitId: string }
   | { kind: 'outcome'; visitId: string }
   | { kind: 'followUpForm'; leadId: string }
   | { kind: 'book'; leadId: string; propertyId?: string }
   | { kind: 'lose'; leadId: string }
+  | { kind: 'message'; leadId: string; about?: MessageKind }
+  | { kind: 'receive'; paymentId: string }
+  | { kind: 'import' }
+  | { kind: 'addAgent' }
+  | { kind: 'retire'; agentId: string }
+  | { kind: 'resetPassword'; agentId: string }
+  | { kind: 'password' }
   | { kind: 'confirm'; title: string; text: string; action: string; run: () => Promise<boolean> };
 
 interface Toast {
@@ -47,6 +58,7 @@ interface Crm {
   leads: ScoredLead[];
   visits: Visit[];
   followUps: FollowUp[];
+  payments: Payment[];
   agents: Agent[];
   projects: Project[];
   properties: Property[];
@@ -58,9 +70,16 @@ interface Crm {
   /** Goes up after every change, so views that fetch their own data know to refetch. */
   version: number;
   /** Sends a change. Resolves to null when it worked, or to the reason it did not. */
-  send: (method: string, path: string, body?: unknown, done?: string) => Promise<string | null>;
+  send: (
+    method: string,
+    path: string,
+    body?: unknown,
+    done?: string,
+    answer?: (data: unknown) => void,
+  ) => Promise<string | null>;
   /** Same, for one-tap buttons with no form to show an error in. */
   act: (method: string, path: string, body?: unknown, done?: string) => Promise<boolean>;
+  say: (text: string, bad?: boolean) => void;
   move: (lead: ScoredLead, stage: Stage) => void;
   dialogs: Dialog[];
   open: (dialog: Dialog) => void;
@@ -116,14 +135,15 @@ export function CrmProvider(props: { me: Me; signedOut: () => void; children: Re
   }, [toast]);
 
   const send = useCallback<Crm['send']>(
-    async (method, path, body, done) => {
+    async (method, path, body, done, answer) => {
       try {
         const response = await backend.request(method, path, body);
         if (response.status === 401) {
           signedOut();
           return 'Your session ended. Please sign in again.';
         }
-        await readJson(response);
+        const data = await readJson<unknown>(response);
+        answer?.(data);
         await refresh();
         if (done) setToast({ text: done });
         return null;
@@ -160,6 +180,10 @@ export function CrmProvider(props: { me: Me; signedOut: () => void; children: Re
       leads: mine(data.leads),
       visits: mine(data.visits),
       followUps: mine(data.followUps),
+      payments: data.payments.filter((p) => {
+        const lead = leads.get(p.leadId);
+        return lead && (!agentId || lead.agentId === agentId);
+      }),
       lead: (id) => leads.get(id),
       property: (id) => properties.get(id),
       agentName: (id) => agents.get(id) ?? '',
@@ -168,6 +192,7 @@ export function CrmProvider(props: { me: Me; signedOut: () => void; children: Re
       version,
       send,
       act,
+      say: (text, bad) => setToast({ text, bad }),
       move(lead, stage) {
         if (stage === lead.stage) return;
         if (stage === 'Booked') return open({ kind: 'book', leadId: lead.id });

@@ -1,20 +1,29 @@
 # Plotline
 
-A CRM for a real estate sales team: inventory, leads, pipeline, site visits, follow-ups and analytics.
+A CRM for a real estate sales team, from the first enquiry to the last instalment.
 All the people, buildings and prices in it are made up.
 
-![Three towers drawn as stacks of flats, coloured by status](docs/properties.png)
+![The dashboard, with a skyline whose lit windows are sold homes](docs/dashboard.png)
 
 ## What it does
 
-- **Properties.** Each building is drawn as it stands, one cell for each flat, coloured by status. Filters dim what does not fit. Villas, plots and offices are listed below.
-- **Leads.** Every buyer has a score out of 100 with the reason for each point, a list of available properties that fit, and a full history.
+- **Dashboard.** The skyline is the agency's own towers, and a window lights up when that home is booked. Below it: results against the period before, booked value and open pipeline by month, lead sources, the sales funnel, buyers against stock in each area, top agents, and good leads nobody has called this week.
+- **Leads.** Every buyer has a score out of 100 with the reason for each point, a list of available properties that fit, and a full history. Import a CSV from a property portal or spreadsheet, or export what is on screen.
 - **Pipeline.** Drag a card between stages, or use its menu. Booking asks for the unit and price; losing a lead asks why.
-- **Site visits.** A week view. Recording an outcome plans the next call by itself.
+- **Site visits.** A week calendar. Recording an outcome plans the next call by itself.
 - **Follow-ups.** Late, today, tomorrow and after, for each agent.
-- **Analytics.** Funnel, sources, team results, reasons for losing leads, booked value by month and current stock.
+- **Messages.** Ready-written WhatsApp messages with the buyer's name, matching homes, visit time or amount due filled in. The agent checks the text and sends it from WhatsApp.
+- **Properties.** Each building is drawn as it stands, one cell for each flat, coloured by status. There is also a gallery and a list.
+- **Payments.** Each booking gets a five-part payment plan. The page shows what came in, what is late and what is due.
+- **Analytics.** Funnel, sources, when leads arrive, reasons for losing them, team results and stock.
+- **Team.** A manager adds agents, resets passwords, sees who is overloaded, and removes an agent by handing their work to a colleague.
+- **Enquiry page.** A public page at `/#enquire` with live stock and a form. An enquiry becomes a lead with an agent and a first call due within the hour.
+
+![Three towers drawn as stacks of flats, coloured by status](docs/properties.png)
 
 ![The pipeline board](docs/pipeline.png)
+
+![Analytics](docs/analytics.png)
 
 ## Run it
 
@@ -67,20 +76,23 @@ Rules worth reading the code for:
 
 - A unit can have one buyer. The service checks it, and a unique index in Postgres enforces it.
 - Cancelling a booking puts the unit back on sale. A sold unit is final.
+- A booking with money received cannot be cancelled until those payments are undone.
 - An agent cannot have two visits within the same hour.
 - Closing a lead cancels its visits and follow-ups. Reassigning it hands them over.
 - Duplicate phone numbers are refused, without telling an agent whose customer it is.
 - Another agent's records answer "not found", not "forbidden".
 
-Sign-in uses scrypt password hashes, HttpOnly SameSite cookies, session tokens stored only as digests, and a lockout after five failed attempts.
+Sign-in uses scrypt password hashes, HttpOnly SameSite cookies, session tokens stored only as digests, and a lockout after five failed attempts. The public form takes at most 20 enquiries from one address in ten minutes and ignores bots that fill its hidden field.
 
 ## Limits
 
 - The lead score is a fixed points table, not machine learning.
 - Each request loads the whole agency's records except the activity log, and changes are saved one at a time. That suits one agency with thousands of leads, not millions.
 - Colleagues' changes appear when you change something or come back to the tab, not instantly.
-- It does not send messages. A follow-up records a call, WhatsApp or email that a person makes.
-- There is no screen for managing accounts or resetting passwords.
+- It does not send messages by itself. It writes a WhatsApp message and opens it, and a person presses send.
+- It records payments but does not collect them. There is no payment gateway.
+- Property pictures are drawings. There is no photo upload.
+- Managers can reset an agent's password, but there is no reset by email.
 - One time zone (India) and one currency (rupees).
 
 ## Tests

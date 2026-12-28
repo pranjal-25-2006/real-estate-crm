@@ -2,30 +2,35 @@ import { useState } from 'react';
 import { DAY } from '../../../shared/time.ts';
 import { STAGES, type ScoredLead, type Stage } from '../../../shared/types.ts';
 import { useCrm } from '../crm.tsx';
-import { ago, money, plural } from '../format.ts';
-import { Band, LeadLink, Select } from '../ui.tsx';
+import { ago, daysFromToday, money, plural } from '../format.ts';
+import { Icon } from '../icons.tsx';
+import { Avatar, Head, LeadLink, Score } from '../ui.tsx';
 
 const RECENT = 60;
+const worth = (rows: ScoredLead[]) => rows.reduce((n, l) => n + (l.dealValue ?? l.budgetMax), 0);
 
 export function Pipeline() {
   const { leads, lead, now, move } = useCrm();
   const [over, setOver] = useState<Stage | null>(null);
   const open = leads.filter((l) => l.stage !== 'Booked' && l.stage !== 'Lost');
-  const worth = (rows: ScoredLead[]) => rows.reduce((n, l) => n + (l.dealValue ?? l.budgetMax), 0);
+  const total = Math.max(1, worth(open));
 
   return (
     <>
-      <header className="head">
-        <div>
-          <h1>{money(worth(open))} in play</h1>
-          <p>
-            {plural(open.length, 'open lead')}, counted at each buyer’s top budget. Drag a card, or
-            use its menu, to move it. Booked and Lost show the last {RECENT} days.
-          </p>
-        </div>
-      </header>
+      <Head
+        title={`${money(worth(open))} in play`}
+        note={`${plural(open.length, 'open lead')}, counted at each buyer’s top budget. Drag a card to move it, or use its arrow menu. Booked and Lost show the last ${RECENT} days.`}
+      />
+      <div className="split" aria-hidden="true">
+        {STAGES.slice(0, 5).map((s, i) => {
+          const value = worth(open.filter((l) => l.stage === s));
+          return value ? (
+            <i key={s} style={{ flexGrow: value / total, background: `var(--stage-${i})` }} />
+          ) : null;
+        })}
+      </div>
       <div className="board" tabIndex={0} role="group" aria-label="Pipeline stages">
-        {STAGES.map((stage) => {
+        {STAGES.map((stage, i) => {
           const closed = stage === 'Booked' || stage === 'Lost';
           const cards = leads
             .filter(
@@ -52,14 +57,18 @@ export function Pipeline() {
                 if (dropped) move(dropped, stage);
               }}
             >
-              <h2>
-                {stage} <small>{cards.length}</small>
-              </h2>
-              <p>{stage === 'Lost' ? 'No value' : money(worth(cards))}</p>
+              <header>
+                <h2>
+                  <i style={{ background: `var(--stage-${i})` }} />
+                  {stage} <small>{cards.length}</small>
+                </h2>
+                <p>{stage === 'Lost' ? 'Last 60 days' : money(worth(cards))}</p>
+              </header>
               <ul>
                 {cards.map((l) => (
-                  <Card key={l.id} lead={l} />
+                  <DealCard key={l.id} lead={l} />
                 ))}
+                {!cards.length && <li className="none">Drop a lead here</li>}
               </ul>
             </section>
           );
@@ -69,9 +78,10 @@ export function Pipeline() {
   );
 }
 
-function Card({ lead }: { lead: ScoredLead }) {
-  const { move, property, me, agentName } = useCrm();
+function DealCard({ lead }: { lead: ScoredLead }) {
+  const { move, property, agentName, now } = useCrm();
   const closed = lead.stage === 'Booked' || lead.stage === 'Lost';
+  const days = -daysFromToday(lead.stageAt, now);
   return (
     <li
       draggable
@@ -80,27 +90,40 @@ function Card({ lead }: { lead: ScoredLead }) {
         e.dataTransfer.effectAllowed = 'move';
       }}
     >
-      <LeadLink id={lead.id} />
+      <div className="deal-top">
+        <LeadLink id={lead.id} />
+        <label className="mover" title="Move to another stage">
+          <Icon name="later" size={17} />
+          <select
+            id={`move-${lead.id}`}
+            aria-label={`Move ${lead.name} to another stage`}
+            value={lead.stage}
+            onChange={(e) => move(lead, e.target.value as Stage)}
+          >
+            {STAGES.map((s) => (
+              <option key={s}>{s}</option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <strong>
+        {lead.stage === 'Lost' ? lead.lostReason : money(lead.dealValue ?? lead.budgetMax)}
+      </strong>
       <span>
         {lead.stage === 'Booked'
-          ? `${property(lead.propertyId!)?.code}, ${money(lead.dealValue!)}`
-          : lead.stage === 'Lost'
-            ? lead.lostReason
-            : `${lead.bhk ? `${lead.bhk} BHK` : lead.type}, up to ${money(lead.budgetMax)}`}
+          ? property(lead.propertyId!)?.code
+          : `${lead.bhk ? `${lead.bhk} BHK` : lead.type}${lead.localities.length ? ` in ${lead.localities[0]}` : ''}`}
       </span>
-      {!closed && (
-        <span>
-          <Band lead={lead} /> {lead.lastContactAt ? ago(lead.lastContactAt) : 'Not contacted'}
+      <div className="deal-foot">
+        <span title={agentName(lead.agentId)}>
+          <Avatar name={agentName(lead.agentId)} size={28} />
+          <span className="sr">{agentName(lead.agentId)}</span>
         </span>
-      )}
-      {me.role === 'manager' && <span>{agentName(lead.agentId)}</span>}
-      <Select
-        id={`move-${lead.id}`}
-        label={`Move ${lead.name} to another stage`}
-        value={lead.stage}
-        options={STAGES}
-        onChange={(stage) => move(lead, stage)}
-      />
+        <small>
+          {closed ? ago(lead.stageAt) : days ? `${plural(days, 'day')} here` : 'New here'}
+        </small>
+        {!closed && <Score lead={lead} />}
+      </div>
     </li>
   );
 }

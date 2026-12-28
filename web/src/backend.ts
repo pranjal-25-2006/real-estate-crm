@@ -1,16 +1,18 @@
-import type { Me } from '../../shared/types.ts';
+import type { Me, Member } from '../../shared/types.ts';
 
 export interface Backend {
   /** True when everything runs in this browser and there is nothing to sign in to. */
   demo: boolean;
   request(method: string, path: string, body?: unknown): Promise<Response>;
-  me(): Promise<Me | null>;
+  me(): Promise<Me | Member | null>;
   login(email: string, password: string): Promise<void>;
   logout(): Promise<void>;
   /** Demo only: the people you can look through the eyes of. */
   people: Me[];
   become(me: Me): void;
   reset(): void;
+  /** Offers a file to the person, or is null where the page may not. */
+  saver(): Promise<((filename: string, text: string) => Promise<void>) | null>;
 }
 
 export async function readJson<T>(response: Response): Promise<T> {
