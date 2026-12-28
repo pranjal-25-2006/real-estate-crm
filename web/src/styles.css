@@ -2171,6 +2171,7 @@ legend {
 .sign-in .visitor {
   display: flex;
   align-items: center;
+  justify-content: flex-start;
   gap: 14px;
   width: 100%;
   height: auto;
