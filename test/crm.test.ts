@@ -1,0 +1,251 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import { SqliteStore } from '../server/sqlite.ts';
+import { createApi } from '../shared/api.ts';
+import { matchLead } from '../shared/rules.ts';
+import { createSeed } from '../shared/seed.ts';
+import { CrmService } from '../shared/service.ts';
+import { MemoryStore, type Store } from '../shared/store.ts';
+import { DAY, HOUR, iso, startOfDay } from '../shared/time.ts';
+import type { Analytics, FollowUp, Lead, Property, Visit } from '../shared/types.ts';
+
+const T0 = Date.parse('2026-12-28T06:30:00Z'); // noon in Pune
+const stores: [string, () => Store][] = [
+  ['memory', () => new MemoryStore(createSeed(T0))],
+  [
+    'sqlite',
+    () => {
+      const store = new SqliteStore(':memory:');
+      store.load(createSeed(T0));
+      return store;
+    },
+  ],
+];
+
+// Every rule is checked through the API, on both storage engines.
+describe.each(stores)('CRM on %s', (_name, open) => {
+  let store: Store;
+  let now: number;
+  let api: ReturnType<typeof createApi>;
+
+  beforeEach(() => {
+    store = open();
+    now = T0;
+    api = createApi(new CrmService(store, () => now));
+  });
+
+  const call = async <T = { error: string }>(method: string, path: string, body?: unknown) => {
+    const res = await api.request(`/api${path}`, {
+      method,
+      headers: { 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: res.status, body: (await res.json()) as T };
+  };
+  const input = {
+    name: 'Test Buyer',
+    phone: '+91 50000 00001',
+    email: '',
+    source: 'Referral',
+    agentId: 'ag_1',
+    budgetMin: 8000000,
+    budgetMax: 12000000,
+    type: 'Apartment',
+    bhk: 2,
+    localities: ['Baner'],
+    timeline: 'Immediate',
+  };
+  const addLead = async (extra = {}) =>
+    (await call<Lead>('POST', '/leads', { ...input, ...extra })).body;
+  const freeUnit = () => store.all('properties').find((p) => p.status === 'Available')!;
+  const lead = (id: string) => store.get('leads', id)!;
+  const book = (id: string, unit: Property) =>
+    call('POST', `/leads/${id}/move`, {
+      stage: 'Booked',
+      propertyId: unit.id,
+      dealValue: unit.price,
+    });
+
+  it('gives a new lead a first follow-up within the hour', async () => {
+    const { id } = await addLead();
+    const tasks = store.all('followUps').filter((f) => f.leadId === id);
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0].dueAt).toBe(iso(T0 + HOUR));
+  });
+
+  it('refuses a duplicate phone number however it is typed', async () => {
+    await addLead();
+    const again = await call('POST', '/leads', { ...input, name: 'Twin', phone: '5000000001' });
+    expect(again.status).toBe(409);
+    expect(again.body.error).toContain('Test Buyer');
+  });
+
+  it('rejects bad input with a readable message', async () => {
+    expect((await call('POST', '/leads', { ...input, name: ' ' })).body.error).toBe(
+      'Name is needed.',
+    );
+    expect((await call('POST', '/leads', { ...input, budgetMin: 99000000 })).status).toBe(400);
+    expect((await call('POST', '/leads')).status).toBe(400);
+    expect((await call('POST', '/leads/nope/move', { stage: 'New' })).status).toBe(404);
+  });
+
+  it('books a unit once, and releases it when the booking falls through', async () => {
+    const [a, b] = [await addLead(), await addLead({ phone: '5000000002' })];
+    const unit = freeUnit();
+    expect((await book(a.id, unit)).status).toBe(200);
+    expect(store.get('properties', unit.id)!.status).toBe('Booked');
+    expect((await book(b.id, unit)).status).toBe(409);
+    expect(lead(b.id).stage).toBe('New');
+
+    await call('POST', `/leads/${a.id}/move`, { stage: 'Negotiation' });
+    expect(store.get('properties', unit.id)!.status).toBe('Available');
+    expect(lead(a.id)).toMatchObject({ propertyId: null, dealValue: null, bookedAt: null });
+    expect((await book(b.id, unit)).status).toBe(200);
+  });
+
+  it('needs a unit and price to book, and a reason to lose', async () => {
+    const { id } = await addLead();
+    expect((await call('POST', `/leads/${id}/move`, { stage: 'Booked' })).status).toBe(400);
+    expect((await call('POST', `/leads/${id}/move`, { stage: 'Lost' })).status).toBe(400);
+    expect(lead(id).stage).toBe('New');
+  });
+
+  it('clears open work when a lead is lost', async () => {
+    const { id } = await addLead();
+    await call('POST', '/visits', {
+      leadId: id,
+      propertyId: freeUnit().id,
+      at: iso(T0 + 40 * DAY),
+    });
+    await call('POST', `/leads/${id}/move`, { stage: 'Lost', lostReason: 'Bought elsewhere' });
+    expect(store.all('followUps').some((f) => f.leadId === id && !f.doneAt)).toBe(false);
+    expect(store.all('visits').find((v) => v.leadId === id)!.status).toBe('Cancelled');
+  });
+
+  it('moves a lead to Site visit when one is scheduled, and stops an agent double booking', async () => {
+    const [a, b] = [await addLead(), await addLead({ phone: '5000000002' })];
+    const at = T0 + 40 * DAY;
+    const visit = { propertyId: freeUnit().id };
+    expect((await call('POST', '/visits', { ...visit, leadId: a.id, at: iso(at) })).status).toBe(
+      201,
+    );
+    expect(lead(a.id).stage).toBe('Site visit');
+    const clash = { ...visit, leadId: b.id, at: iso(at + HOUR / 2) };
+    expect((await call('POST', '/visits', clash)).status).toBe(409);
+    expect((await call('POST', '/visits', { ...clash, at: iso(at + HOUR) })).status).toBe(201);
+    expect((await call('POST', '/visits', { ...clash, at: iso(T0 - DAY) })).status).toBe(400);
+  });
+
+  it('turns a finished visit into a call the next morning', async () => {
+    const { id } = await addLead();
+    const { body: visit } = await call<Visit>('POST', '/visits', {
+      leadId: id,
+      propertyId: freeUnit().id,
+      at: iso(T0 + 40 * DAY),
+    });
+    const done = { status: 'Done', interest: 5, feedback: 'Loved it' };
+    expect((await call('POST', `/visits/${visit.id}/close`, done)).status).toBe(409);
+    now = T0 + 40 * DAY + HOUR;
+    expect((await call('POST', `/visits/${visit.id}/close`, done)).status).toBe(200);
+    expect((await call('POST', `/visits/${visit.id}/close`, done)).status).toBe(409);
+    const due = store.all('followUps').filter((f) => f.leadId === id && f.channel === 'Call');
+    expect(due.map((f) => f.dueAt)).toContain(iso(startOfDay(now) + DAY + 11 * HOUR));
+  });
+
+  it('completes and snoozes follow-ups', async () => {
+    const { id } = await addLead();
+    const task = store.all('followUps').find((f) => f.leadId === id)!;
+    now += 5 * DAY;
+    const { body } = await call<FollowUp>('POST', `/follow-ups/${task.id}/snooze`);
+    expect(Date.parse(body.dueAt)).toBe(startOfDay(now) + DAY + 11 * HOUR);
+    await call('POST', `/follow-ups/${task.id}/complete`);
+    expect(lead(id).stage).toBe('Contacted');
+    expect((await call('POST', `/follow-ups/${task.id}/complete`)).status).toBe(409);
+  });
+
+  it('hands open work to the new agent', async () => {
+    const { id } = await addLead();
+    await call('PUT', `/leads/${id}`, { ...input, agentId: 'ag_2' });
+    expect(store.all('followUps').find((f) => f.leadId === id)!.agentId).toBe('ag_2');
+  });
+
+  it('protects units that are booked or have history', async () => {
+    const { id } = await addLead();
+    const unit = freeUnit();
+    const { id: _id, projectId, floor, line, listedAt, ...fields } = unit;
+    expect(
+      (await call('PUT', `/properties/${unit.id}`, { ...fields, status: 'Booked' })).status,
+    ).toBe(409);
+    await book(id, unit);
+    expect(
+      (await call('PUT', `/properties/${unit.id}`, { ...fields, status: 'Available' })).status,
+    ).toBe(409);
+    expect((await call('DELETE', `/properties/${unit.id}`)).status).toBe(409);
+    expect(
+      (await call('PUT', `/properties/${unit.id}`, { ...fields, status: 'Sold' })).status,
+    ).toBe(200);
+    expect((await call('POST', `/leads/${id}/move`, { stage: 'New' })).status).toBe(409);
+  });
+
+  it('only suggests available units within reach', async () => {
+    const { id } = await addLead();
+    const { body } = await call<{ propertyId: string; fit: number }[]>(
+      'GET',
+      `/leads/${id}/matches`,
+    );
+    expect(body.length).toBeGreaterThan(0);
+    for (const m of body) {
+      const p = store.get('properties', m.propertyId)!;
+      expect(p.status).toBe('Available');
+      expect(p.price).toBeLessThanOrEqual(12000000 * 1.05);
+    }
+  });
+
+  it('counts analytics that add up', async () => {
+    const before = (await call<Analytics>('GET', '/analytics?days=30')).body;
+    const { id } = await addLead();
+    const unit = freeUnit();
+    now += HOUR;
+    await book(id, unit);
+    const after = (await call<Analytics>('GET', '/analytics?days=30')).body;
+    expect(after.kpis.leads.now).toBe(before.kpis.leads.now + 1);
+    expect(after.kpis.value.now).toBe(before.kpis.value.now + unit.price);
+    expect(after.funnel[0].count).toBe(after.kpis.leads.now);
+    expect(after.sources.reduce((n, s) => n + s.leads, 0)).toBe(after.kpis.leads.now);
+    expect(after.agents.reduce((n, a) => n + a.value, 0)).toBe(after.kpis.value.now);
+    for (let i = 1; i < after.funnel.length; i++)
+      expect(after.funnel[i].count).toBeLessThanOrEqual(after.funnel[i - 1].count);
+  });
+});
+
+it('rolls back every write when a rule fails halfway', () => {
+  const store = new MemoryStore(createSeed(T0));
+  const before = store.all('leads').length;
+  expect(() =>
+    store.transaction(() => {
+      store.remove('leads', store.all('leads')[0].id);
+      throw new Error('no');
+    }),
+  ).toThrow();
+  expect(store.all('leads')).toHaveLength(before);
+});
+
+it('makes demo data that obeys the rules at any time of day', () => {
+  for (let hour = 0; hour < 24; hour += 3) {
+    const now = startOfDay(T0) + hour * HOUR;
+    const seed = createSeed(now);
+    const units = new Map(seed.properties.map((p) => [p.id, p]));
+    const held = seed.leads.filter((l) => l.propertyId).map((l) => l.propertyId!);
+    expect(new Set(held).size).toBe(held.length);
+    expect(seed.properties.filter((p) => ['Booked', 'Sold'].includes(p.status))).toHaveLength(
+      held.length,
+    );
+    for (const l of seed.leads) {
+      expect(l.stage === 'Booked').toBe(l.propertyId !== null);
+      if (l.propertyId) expect(matchLead(l, units.get(l.propertyId)!)).not.toBeNull();
+    }
+    for (const a of seed.activities) expect(Date.parse(a.at)).toBeLessThanOrEqual(now);
+    const busy = seed.visits.map((v) => v.agentId + v.at);
+    expect(new Set(busy).size).toBe(busy.length);
+    expect(new Set(seed.leads.map((l) => l.phone)).size).toBe(seed.leads.length);
+  }
+});
