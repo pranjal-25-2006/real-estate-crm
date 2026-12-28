@@ -1,7 +1,12 @@
-import { rmSync } from 'node:fs';
 import { open } from './setup.ts';
 
-const path = process.env.DB_PATH ?? 'data/plotline.db';
-for (const suffix of ['', '-wal', '-shm']) rmSync(path + suffix, { force: true });
-open();
+if (!process.argv.includes('--yes')) {
+  console.error(
+    'This erases every Plotline record and account in the database, then restores the demo.\n' +
+      'To go ahead: npm run reset -- --yes',
+  );
+  process.exit(1);
+}
+const { sql } = await open({ erase: true });
+await sql.close();
 console.log('Demo data and accounts restored.');

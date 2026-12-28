@@ -1,37 +1,46 @@
-import { beforeEach, describe, expect, it } from 'vitest';
-import { SqliteStore } from '../server/sqlite.ts';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import type { Sql } from '../server/sql.ts';
 import { createApi } from '../shared/api.ts';
 import { matchLead } from '../shared/rules.ts';
 import { createSeed } from '../shared/seed.ts';
-import { CrmService } from '../shared/service.ts';
-import { MemoryStore, type Store } from '../shared/store.ts';
+import { MemoryDatabase, type Database } from '../shared/database.ts';
+import { MemoryStore } from '../shared/store.ts';
 import { DAY, HOUR, iso, startOfDay } from '../shared/time.ts';
-import type { Analytics, FollowUp, Lead, Property, Visit } from '../shared/types.ts';
+import type { Analytics, FollowUp, Lead, Property, TableName, Visit } from '../shared/types.ts';
+import { freshDatabase, openTestSql } from './postgres.ts';
+
+/** Row order is not part of the contract, so compare lists by id. */
+const sortRows = (data: object) =>
+  Object.fromEntries(
+    Object.entries(data).map(([k, v]) => [
+      k,
+      Array.isArray(v) && v[0]?.id ? v.toSorted((a, b) => a.id.localeCompare(b.id)) : v,
+    ]),
+  );
 
 const T0 = Date.parse('2026-12-28T06:30:00Z'); // noon in Pune
-const stores: [string, () => Store][] = [
-  ['memory', () => new MemoryStore(createSeed(T0))],
-  [
-    'sqlite',
-    () => {
-      const store = new SqliteStore(':memory:');
-      store.load(createSeed(T0));
-      return store;
-    },
-  ],
-];
+const engines = ['memory', 'postgres'] as const;
 
 // Every rule is checked through the API, on both storage engines.
-describe.each(stores)('CRM on %s', (_name, open) => {
-  let store: Store;
+describe.each(engines)('CRM on %s', (engine) => {
+  let db: Database;
+  let sql: Sql;
   let now: number;
   let api: ReturnType<typeof createApi>;
 
-  beforeEach(() => {
-    store = open();
-    now = T0;
-    api = createApi(new CrmService(store, () => now));
+  beforeAll(async () => {
+    if (engine === 'postgres') sql = await openTestSql();
   });
+  afterAll(() => sql?.close());
+  beforeEach(async () => {
+    if (engine === 'postgres') db = await freshDatabase(sql, createSeed(T0));
+    else db = new MemoryDatabase(new MemoryStore(createSeed(T0)));
+    now = T0;
+    api = createApi(db, undefined, () => now);
+  });
+  const all = <K extends TableName>(table: K) => db.read('none', (s) => s.all(table));
+  const get = async <K extends TableName>(table: K, id: string) =>
+    (await db.read('none', (s) => s.get(table, id)))!;
 
   const call = async <T = { error: string }>(method: string, path: string, body?: unknown) => {
     const res = await api.request(`/api${path}`, {
@@ -56,8 +65,8 @@ describe.each(stores)('CRM on %s', (_name, open) => {
   };
   const addLead = async (extra = {}) =>
     (await call<Lead>('POST', '/leads', { ...input, ...extra })).body;
-  const freeUnit = () => store.all('properties').find((p) => p.status === 'Available')!;
-  const lead = (id: string) => store.get('leads', id)!;
+  const freeUnit = async () => (await all('properties')).find((p) => p.status === 'Available')!;
+  const lead = (id: string) => get('leads', id);
   const book = (id: string, unit: Property) =>
     call('POST', `/leads/${id}/move`, {
       stage: 'Booked',
@@ -67,7 +76,7 @@ describe.each(stores)('CRM on %s', (_name, open) => {
 
   it('gives a new lead a first follow-up within the hour', async () => {
     const { id } = await addLead();
-    const tasks = store.all('followUps').filter((f) => f.leadId === id);
+    const tasks = (await all('followUps')).filter((f) => f.leadId === id);
     expect(tasks).toHaveLength(1);
     expect(tasks[0].dueAt).toBe(iso(T0 + HOUR));
   });
@@ -90,15 +99,15 @@ describe.each(stores)('CRM on %s', (_name, open) => {
 
   it('books a unit once, and releases it when the booking falls through', async () => {
     const [a, b] = [await addLead(), await addLead({ phone: '5000000002' })];
-    const unit = freeUnit();
+    const unit = await freeUnit();
     expect((await book(a.id, unit)).status).toBe(200);
-    expect(store.get('properties', unit.id)!.status).toBe('Booked');
+    expect((await get('properties', unit.id)).status).toBe('Booked');
     expect((await book(b.id, unit)).status).toBe(409);
-    expect(lead(b.id).stage).toBe('New');
+    expect((await lead(b.id)).stage).toBe('New');
 
     await call('POST', `/leads/${a.id}/move`, { stage: 'Negotiation' });
-    expect(store.get('properties', unit.id)!.status).toBe('Available');
-    expect(lead(a.id)).toMatchObject({ propertyId: null, dealValue: null, bookedAt: null });
+    expect((await get('properties', unit.id)).status).toBe('Available');
+    expect(await lead(a.id)).toMatchObject({ propertyId: null, dealValue: null, bookedAt: null });
     expect((await book(b.id, unit)).status).toBe(200);
   });
 
@@ -106,29 +115,29 @@ describe.each(stores)('CRM on %s', (_name, open) => {
     const { id } = await addLead();
     expect((await call('POST', `/leads/${id}/move`, { stage: 'Booked' })).status).toBe(400);
     expect((await call('POST', `/leads/${id}/move`, { stage: 'Lost' })).status).toBe(400);
-    expect(lead(id).stage).toBe('New');
+    expect((await lead(id)).stage).toBe('New');
   });
 
   it('clears open work when a lead is lost', async () => {
     const { id } = await addLead();
     await call('POST', '/visits', {
       leadId: id,
-      propertyId: freeUnit().id,
+      propertyId: (await freeUnit()).id,
       at: iso(T0 + 40 * DAY),
     });
     await call('POST', `/leads/${id}/move`, { stage: 'Lost', lostReason: 'Bought elsewhere' });
-    expect(store.all('followUps').some((f) => f.leadId === id && !f.doneAt)).toBe(false);
-    expect(store.all('visits').find((v) => v.leadId === id)!.status).toBe('Cancelled');
+    expect((await all('followUps')).some((f) => f.leadId === id && !f.doneAt)).toBe(false);
+    expect((await all('visits')).find((v) => v.leadId === id)!.status).toBe('Cancelled');
   });
 
   it('moves a lead to Site visit when one is scheduled, and stops an agent double booking', async () => {
     const [a, b] = [await addLead(), await addLead({ phone: '5000000002' })];
     const at = T0 + 40 * DAY;
-    const visit = { propertyId: freeUnit().id };
+    const visit = { propertyId: (await freeUnit()).id };
     expect((await call('POST', '/visits', { ...visit, leadId: a.id, at: iso(at) })).status).toBe(
       201,
     );
-    expect(lead(a.id).stage).toBe('Site visit');
+    expect((await lead(a.id)).stage).toBe('Site visit');
     const clash = { ...visit, leadId: b.id, at: iso(at + HOUR / 2) };
     expect((await call('POST', '/visits', clash)).status).toBe(409);
     expect((await call('POST', '/visits', { ...clash, at: iso(at + HOUR) })).status).toBe(201);
@@ -139,7 +148,7 @@ describe.each(stores)('CRM on %s', (_name, open) => {
     const { id } = await addLead();
     const { body: visit } = await call<Visit>('POST', '/visits', {
       leadId: id,
-      propertyId: freeUnit().id,
+      propertyId: (await freeUnit()).id,
       at: iso(T0 + 40 * DAY),
     });
     const done = { status: 'Done', interest: 5, feedback: 'Loved it' };
@@ -147,30 +156,30 @@ describe.each(stores)('CRM on %s', (_name, open) => {
     now = T0 + 40 * DAY + HOUR;
     expect((await call('POST', `/visits/${visit.id}/close`, done)).status).toBe(200);
     expect((await call('POST', `/visits/${visit.id}/close`, done)).status).toBe(409);
-    const due = store.all('followUps').filter((f) => f.leadId === id && f.channel === 'Call');
+    const due = (await all('followUps')).filter((f) => f.leadId === id && f.channel === 'Call');
     expect(due.map((f) => f.dueAt)).toContain(iso(startOfDay(now) + DAY + 11 * HOUR));
   });
 
   it('completes and snoozes follow-ups', async () => {
     const { id } = await addLead();
-    const task = store.all('followUps').find((f) => f.leadId === id)!;
+    const task = (await all('followUps')).find((f) => f.leadId === id)!;
     now += 5 * DAY;
     const { body } = await call<FollowUp>('POST', `/follow-ups/${task.id}/snooze`);
     expect(Date.parse(body.dueAt)).toBe(startOfDay(now) + DAY + 11 * HOUR);
     await call('POST', `/follow-ups/${task.id}/complete`);
-    expect(lead(id).stage).toBe('Contacted');
+    expect((await lead(id)).stage).toBe('Contacted');
     expect((await call('POST', `/follow-ups/${task.id}/complete`)).status).toBe(409);
   });
 
   it('hands open work to the new agent', async () => {
     const { id } = await addLead();
     await call('PUT', `/leads/${id}`, { ...input, agentId: 'ag_2' });
-    expect(store.all('followUps').find((f) => f.leadId === id)!.agentId).toBe('ag_2');
+    expect((await all('followUps')).find((f) => f.leadId === id)!.agentId).toBe('ag_2');
   });
 
   it('protects units that are booked or have history', async () => {
     const { id } = await addLead();
-    const unit = freeUnit();
+    const unit = await freeUnit();
     const { id: _id, projectId, floor, line, listedAt, ...fields } = unit;
     expect(
       (await call('PUT', `/properties/${unit.id}`, { ...fields, status: 'Booked' })).status,
@@ -194,16 +203,44 @@ describe.each(stores)('CRM on %s', (_name, open) => {
     );
     expect(body.length).toBeGreaterThan(0);
     for (const m of body) {
-      const p = store.get('properties', m.propertyId)!;
+      const p = await get('properties', m.propertyId);
       expect(p.status).toBe('Available');
       expect(p.price).toBeLessThanOrEqual(12000000 * 1.05);
+    }
+  });
+
+  it('lets only one of two people book the same unit at the same moment', async () => {
+    const buyers = [await addLead(), await addLead({ phone: '5000000002' })];
+    const unit = await freeUnit();
+    const results = await Promise.all(buyers.map((b) => book(b.id, unit)));
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect((await all('leads')).filter((l) => l.propertyId === unit.id)).toHaveLength(1);
+  });
+
+  it('deletes a lead with its visits, follow-ups and history', async () => {
+    const { id } = await addLead();
+    expect((await call('GET', `/leads/${id}/activities`)).body).toHaveLength(1);
+    expect((await call('DELETE', `/leads/${id}`)).status).toBe(200);
+    expect((await call('GET', `/leads/${id}/activities`)).status).toBe(404);
+    expect((await all('followUps')).some((f) => f.leadId === id)).toBe(false);
+  });
+
+  it('gives the same answers whichever database is underneath', async () => {
+    const same = createApi(
+      new MemoryDatabase(new MemoryStore(createSeed(T0))),
+      undefined,
+      () => T0,
+    );
+    for (const path of ['/snapshot', '/analytics?days=90']) {
+      const expected = await (await same.request(`/api${path}`)).json();
+      expect(sortRows((await call('GET', path)).body)).toEqual(sortRows(expected));
     }
   });
 
   it('counts analytics that add up', async () => {
     const before = (await call<Analytics>('GET', '/analytics?days=30')).body;
     const { id } = await addLead();
-    const unit = freeUnit();
+    const unit = await freeUnit();
     now += HOUR;
     await book(id, unit);
     const after = (await call<Analytics>('GET', '/analytics?days=30')).body;

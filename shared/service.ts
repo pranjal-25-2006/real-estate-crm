@@ -41,18 +41,13 @@ const SINGULAR: Record<TableName, string> = {
 const digits = (phone: string) => phone.replace(/\D/g, '').slice(-10);
 const isOpen = (lead: Lead) => lead.stage !== 'Booked' && lead.stage !== 'Lost';
 
-/** Every business rule lives here. The API, the SQLite server and the browser demo all share it. */
+/** Every business rule lives here. The server and the browser demo both share it. */
 export class CrmService {
   constructor(
     private store: Store,
     private now: () => number = Date.now,
     private viewer: Viewer = { role: 'manager', agentId: null },
   ) {}
-
-  /** The same service, limited to what this person may see and do. */
-  as(viewer: Viewer) {
-    return new CrmService(this.store, this.now, viewer);
-  }
 
   // ---- permissions: managers see the whole agency, agents see their own leads
 

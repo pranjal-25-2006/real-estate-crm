@@ -1,6 +1,6 @@
 import { createApi } from '../../shared/api.ts';
+import { MemoryDatabase } from '../../shared/database.ts';
 import { createSeed } from '../../shared/seed.ts';
-import { CrmService } from '../../shared/service.ts';
 import { MemoryStore } from '../../shared/store.ts';
 import type { Dataset, Me } from '../../shared/types.ts';
 import type { Backend } from './backend.ts';
@@ -31,7 +31,7 @@ const store = new MemoryStore(seed, (data) => {
     // As above.
   }
 });
-const api = createApi(new CrmService(store), () => me);
+const api = createApi(new MemoryDatabase(store), () => me);
 
 export const backend: Backend = {
   demo: true,

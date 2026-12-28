@@ -1,6 +1,6 @@
 import type { Dataset, TableName, Tables } from './types.ts';
 
-/** The only thing the business rules know about storage. SQLite and memory both implement it. */
+/** The only thing the business rules know about storage. */
 export interface Store {
   all<K extends TableName>(table: K): Tables[K][];
   get<K extends TableName>(table: K, id: string): Tables[K] | undefined;

@@ -3,9 +3,8 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci
 COPY . .
-RUN npm run build && npm prune --omit=dev && mkdir -p data && chown node data
+RUN npm run build && npm prune --omit=dev
 USER node
-ENV HOST=0.0.0.0 PORT=8787 DB_PATH=/app/data/plotline.db
-VOLUME /app/data
+ENV HOST=0.0.0.0 PORT=8787
 EXPOSE 8787
 CMD ["npm", "start"]

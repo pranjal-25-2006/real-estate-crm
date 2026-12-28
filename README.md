@@ -18,7 +18,11 @@ All the people, buildings and prices in it are made up.
 
 ## Run it
 
-Needs Node 22.13 or newer. The database is Node's built-in SQLite, so there is nothing else to install.
+Needs Node 22.13 or newer and a Postgres database. It is made for [Neon](https://neon.com), whose free plan is enough, but any Postgres works.
+
+1. In Neon, create a project, press **Connect** and copy the pooled connection string.
+2. Copy `.env.example` to `.env` and paste the string as `DATABASE_URL`.
+3. Start the app:
 
 ```sh
 npm install
@@ -26,21 +30,23 @@ npm run build
 npm start          # http://127.0.0.1:8787
 ```
 
-The first start creates `data/plotline.db` with demo data and these accounts. The password for all of them is `plotline-demo`.
+The first start creates the tables, adds demo data and makes these accounts. The password for all of them is `plotline-demo`.
 
 | Email                                      | Role                                               |
 | ------------------------------------------ | -------------------------------------------------- |
 | `manager@plotline.test`                    | Manager: sees everyone, edits inventory, reassigns |
 | `aarohi@`, `kabir@`, `meher@`, `rohan@`... | Agent: sees and changes only their own leads       |
 
-For development, `npm run dev` runs the API and the web app with live reload at http://localhost:5173. `npm run reset` erases the database and restores the demo data.
+For development, `npm run dev` runs the API and the web app with live reload at http://localhost:5173. `npm run reset -- --yes` erases all of Plotline's records and accounts and restores the demo data.
 
 | Variable        | Default             | Purpose                                          |
 | --------------- | ------------------- | ------------------------------------------------ |
+| `DATABASE_URL`  | none, required      | Postgres connection string                       |
 | `PORT`, `HOST`  | `8787`, `127.0.0.1` | Where the server listens                         |
-| `DB_PATH`       | `data/plotline.db`  | The SQLite file                                  |
 | `DEMO_PASSWORD` | `plotline-demo`     | Password given to the demo accounts when created |
 | `SECURE_COOKIE` | off                 | Set to `1` when serving over HTTPS               |
+
+No AI key or other paid service is needed.
 
 There is also a `Dockerfile`. Before putting it on the internet, set `DEMO_PASSWORD` and `SECURE_COOKIE`.
 
@@ -48,16 +54,18 @@ There is also a `Dockerfile`. Before putting it on the internet, set `DEMO_PASSW
 
 ```
 shared/   types, validation, business rules, API routes, demo data
-server/   SQLite storage, sign-in and sessions, HTTP server
+server/   Postgres storage, sign-in and sessions, HTTP server
 web/      React app
 test/     rules and permissions, tested through the API
 ```
 
-`shared/service.ts` holds every business rule and talks to a small `Store` interface. `server/sqlite.ts` implements it for real use, `MemoryStore` for the browser. The API is a [Hono](https://hono.dev) app, which takes a `Request` and returns a `Response`, so `npm run build:demo` can put the same API and rules inside a static page with no server. The rule tests run against both stores.
+`shared/service.ts` holds every business rule as plain synchronous code. Each request is one unit of work: `server/postgres.ts` loads the records in a single query, the rules run on that working copy, and whatever changed is saved in one transaction. That keeps the number of trips to a distant database small and fixed. Writers take turns through a Postgres advisory lock, so two people cannot book the same unit at once.
+
+The API is a [Hono](https://hono.dev) app, which takes a `Request` and returns a `Response`, so `npm run build:demo` can put the same API and rules inside a static page with no server. The tables live in their own `plotline` schema, so the database can be shared with other apps. The app fetches data when someone uses it, not on a timer, which lets an idle Neon database go to sleep.
 
 Rules worth reading the code for:
 
-- A unit can have one buyer. The service checks it, and a unique index in SQLite enforces it.
+- A unit can have one buyer. The service checks it, and a unique index in Postgres enforces it.
 - Cancelling a booking puts the unit back on sale. A sold unit is final.
 - An agent cannot have two visits within the same hour.
 - Closing a lead cancels its visits and follow-ups. Reassigning it hands them over.
@@ -69,7 +77,8 @@ Sign-in uses scrypt password hashes, HttpOnly SameSite cookies, session tokens s
 ## Limits
 
 - The lead score is a fixed points table, not machine learning.
-- Lists are loaded whole and filtered in memory. That suits one agency with thousands of leads, not millions.
+- Each request loads the whole agency's records except the activity log, and changes are saved one at a time. That suits one agency with thousands of leads, not millions.
+- Colleagues' changes appear when you change something or come back to the tab, not instantly.
 - It does not send messages. A follow-up records a call, WhatsApp or email that a person makes.
 - There is no screen for managing accounts or resetting passwords.
 - One time zone (India) and one currency (rupees).
@@ -80,3 +89,5 @@ Sign-in uses scrypt password hashes, HttpOnly SameSite cookies, session tokens s
 npm test
 npm run typecheck
 ```
+
+The tests run on [PGlite](https://pglite.dev), Postgres compiled to run inside Node, so they need no database. To use a real server, set `TEST_DATABASE_URL`. The tests erase its `plotline` schema, so never point it at real data, and run one test file at a time.

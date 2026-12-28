@@ -1,5 +1,14 @@
 import { DAY } from './time.ts';
-import type { Activity, Lead, Match, Property, Score, Source, Visit } from './types.ts';
+import type {
+  Activity,
+  ActivityKind,
+  Lead,
+  Match,
+  Property,
+  Score,
+  Source,
+  Visit,
+} from './types.ts';
 
 const SOURCE_POINTS: Record<Source, number> = {
   Referral: 15,
@@ -10,8 +19,8 @@ const SOURCE_POINTS: Record<Source, number> = {
   'Instagram ad': 5,
 };
 
-const CONTACT = new Set(['Call', 'WhatsApp', 'Email', 'visit']);
-export const isContact = (a: Activity) => CONTACT.has(a.kind);
+export const CONTACT_KINDS = new Set<ActivityKind>(['Call', 'WhatsApp', 'Email', 'visit']);
+export const isContact = (a: Activity) => CONTACT_KINDS.has(a.kind);
 
 /** Buyers usually stretch a little, so a unit up to 5% over budget still counts. */
 export const STRETCH = 1.05;

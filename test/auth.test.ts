@@ -1,25 +1,30 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../server/app.ts';
 import { Auth } from '../server/auth.ts';
-import { SqliteStore } from '../server/sqlite.ts';
+import type { PostgresDatabase } from '../server/postgres.ts';
+import type { Sql } from '../server/sql.ts';
 import { createSeed } from '../shared/seed.ts';
 import { DAY } from '../shared/time.ts';
 import type { Analytics, Snapshot } from '../shared/types.ts';
+import { freshDatabase, openTestSql } from './postgres.ts';
 
 const T0 = Date.parse('2026-12-28T06:30:00Z');
 
 describe('sign-in and permissions', () => {
   let now: number;
-  let store: SqliteStore;
+  let sql: Sql;
+  let db: PostgresDatabase;
   let app: ReturnType<typeof createApp>;
 
-  beforeEach(() => {
+  beforeAll(async () => void (sql = await openTestSql()));
+  afterAll(() => sql.close());
+  beforeEach(async () => {
     now = T0;
-    store = new SqliteStore(':memory:');
-    store.load(createSeed(T0));
-    const auth = new Auth(store.db, { secureCookie: false, now: () => now });
-    auth.addDemoUsers(store.all('agents'), 'secret');
-    app = createApp(store, auth, () => now);
+    const seed = createSeed(T0);
+    db = await freshDatabase(sql, seed);
+    const auth = new Auth(sql, { secureCookie: false, now: () => now });
+    await auth.addDemoUsers(seed.agents, 'secret');
+    app = createApp(db, auth, () => now);
   });
 
   const call = (method: string, path: string, cookie = '', body?: unknown) =>
@@ -60,6 +65,12 @@ describe('sign-in and permissions', () => {
     expect((await call('GET', '/me', second)).status).toBe(401);
   });
 
+  it('counts wrong passwords sent all at once', async () => {
+    const tries = await Promise.all(Array.from({ length: 12 }, () => login('meher', 'wrong')));
+    expect(tries.filter((t) => t.status === 401)).toHaveLength(5);
+    expect(tries.filter((t) => t.status === 429)).toHaveLength(7);
+  });
+
   it('locks an account after five wrong passwords, then lets it back', async () => {
     for (let i = 0; i < 5; i++) expect((await login('kabir', 'wrong')).status).toBe(401);
     expect((await login('kabir')).status).toBe(429);
@@ -79,14 +90,20 @@ describe('sign-in and permissions', () => {
     const all = (await (
       await call('GET', '/snapshot', await session('manager'))
     ).json()) as Snapshot;
-    expect(all.leads.length).toBe(store.all('leads').length);
+    expect(all.leads.length).toBe((await db.read('none', (s) => s.all('leads'))).length);
   });
 
   it('stops agents touching other people’s records or the inventory', async () => {
     const kabir = await session('kabir');
-    const other = store.all('leads').find((l) => l.agentId === 'ag_1' && l.stage === 'Contacted')!;
-    const own = store.all('leads').find((l) => l.agentId === 'ag_2' && l.stage === 'Contacted')!;
-    const visit = store.all('visits').find((v) => v.agentId === 'ag_1')!;
+    const other = (await db.read('none', (s) => s.all('leads'))).find(
+      (l) => l.agentId === 'ag_1' && l.stage === 'Contacted',
+    )!;
+    const own = (await db.read('none', (s) => s.all('leads'))).find(
+      (l) => l.agentId === 'ag_2' && l.stage === 'Contacted',
+    )!;
+    const visit = (await db.read('none', (s) => s.all('visits'))).find(
+      (v) => v.agentId === 'ag_1',
+    )!;
     const move = { stage: 'Qualified' };
     expect((await call('POST', `/leads/${other.id}/move`, kabir, move)).status).toBe(404);
     expect((await call('GET', `/leads/${other.id}/activities`, kabir)).status).toBe(404);

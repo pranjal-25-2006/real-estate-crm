@@ -1,7 +1,8 @@
 import { Hono, type Context } from 'hono';
 import type { z } from 'zod';
 import * as s from './schemas.ts';
-import { DomainError, type CrmService } from './service.ts';
+import type { Activities, Database } from './database.ts';
+import { CrmService, DomainError } from './service.ts';
 import type { Viewer } from './types.ts';
 
 export function sendError(error: Error, c: Context) {
@@ -14,10 +15,17 @@ export function sendError(error: Error, c: Context) {
  * The HTTP API. Hono speaks plain Request/Response, so the Node server and the
  * browser-only demo run this same function.
  */
-export function createApi(service: CrmService, viewerOf?: (c: Context) => Viewer) {
+export function createApi(
+  db: Database,
+  viewerOf?: (c: Context) => Viewer,
+  now: () => number = Date.now,
+) {
   const api = new Hono().basePath('/api');
 
-  const crmFor = (c: Context) => (viewerOf ? service.as(viewerOf(c)) : service);
+  const read = <T>(c: Context, activities: Activities, work: (crm: CrmService) => T) =>
+    db.read(activities, (store) => work(new CrmService(store, now, viewerOf?.(c))));
+  const write = <T>(c: Context, work: (crm: CrmService) => T) =>
+    db.write((store) => work(new CrmService(store, now, viewerOf?.(c))));
 
   const parse = <T extends z.ZodType>(schema: T, value: unknown): z.infer<T> => {
     const result = schema.safeParse(value);
@@ -30,62 +38,80 @@ export function createApi(service: CrmService, viewerOf?: (c: Context) => Viewer
   api.onError(sendError);
   api.notFound((c) => c.json({ error: 'No such endpoint.' }, 404));
 
-  api.get('/snapshot', (c) => c.json(crmFor(c).snapshot()));
-  api.get('/analytics', (c) => {
+  api.get('/snapshot', async (c) => c.json(await read(c, 'contacts', (crm) => crm.snapshot())));
+  api.get('/analytics', async (c) => {
     const q = parse(s.analyticsQuery, c.req.query());
-    return c.json(crmFor(c).analytics(q.days, q.agentId || null));
+    return c.json(await read(c, 'contacts', (crm) => crm.analytics(q.days, q.agentId || null)));
   });
 
-  api.post('/leads', async (c) => c.json(crmFor(c).createLead(await body(c, s.leadInput)), 201));
-  api.put('/leads/:id', async (c) =>
-    c.json(crmFor(c).updateLead(c.req.param('id'), await body(c, s.leadInput))),
-  );
-  api.delete('/leads/:id', (c) => {
-    crmFor(c).deleteLead(c.req.param('id'));
+  api.post('/leads', async (c) => {
+    const input = await body(c, s.leadInput);
+    return c.json(await write(c, (crm) => crm.createLead(input)), 201);
+  });
+  api.put('/leads/:id', async (c) => {
+    const input = await body(c, s.leadInput);
+    return c.json(await write(c, (crm) => crm.updateLead(c.req.param('id'), input)));
+  });
+  api.delete('/leads/:id', async (c) => {
+    await write(c, (crm) => crm.deleteLead(c.req.param('id')));
     return c.json({ ok: true });
   });
-  api.post('/leads/:id/move', async (c) =>
-    c.json(crmFor(c).moveLead(c.req.param('id'), await body(c, s.moveInput))),
-  );
-  api.get('/leads/:id/activities', (c) => c.json(crmFor(c).activities(c.req.param('id'))));
+  api.post('/leads/:id/move', async (c) => {
+    const input = await body(c, s.moveInput);
+    return c.json(await write(c, (crm) => crm.moveLead(c.req.param('id'), input)));
+  });
+  api.get('/leads/:id/activities', async (c) => {
+    const leadId = c.req.param('id');
+    return c.json(await read(c, { leadId }, (crm) => crm.activities(leadId)));
+  });
   api.post('/leads/:id/activities', async (c) => {
     const { kind, text } = await body(c, s.contactInput);
-    crmFor(c).logContact(c.req.param('id'), kind, text);
+    await write(c, (crm) => crm.logContact(c.req.param('id'), kind, text));
     return c.json({ ok: true }, 201);
   });
-  api.get('/leads/:id/matches', (c) => c.json(crmFor(c).matchesForLead(c.req.param('id'))));
+  api.get('/leads/:id/matches', async (c) =>
+    c.json(await read(c, 'none', (crm) => crm.matchesForLead(c.req.param('id')))),
+  );
 
-  api.post('/properties', async (c) =>
-    c.json(crmFor(c).createProperty(await body(c, s.propertyInput)), 201),
-  );
-  api.put('/properties/:id', async (c) =>
-    c.json(crmFor(c).updateProperty(c.req.param('id'), await body(c, s.propertyInput))),
-  );
-  api.delete('/properties/:id', (c) => {
-    crmFor(c).deleteProperty(c.req.param('id'));
+  api.post('/properties', async (c) => {
+    const input = await body(c, s.propertyInput);
+    return c.json(await write(c, (crm) => crm.createProperty(input)), 201);
+  });
+  api.put('/properties/:id', async (c) => {
+    const input = await body(c, s.propertyInput);
+    return c.json(await write(c, (crm) => crm.updateProperty(c.req.param('id'), input)));
+  });
+  api.delete('/properties/:id', async (c) => {
+    await write(c, (crm) => crm.deleteProperty(c.req.param('id')));
     return c.json({ ok: true });
   });
-  api.get('/properties/:id/matches', (c) =>
-    c.json(crmFor(c).matchesForProperty(c.req.param('id'))),
+  api.get('/properties/:id/matches', async (c) =>
+    c.json(await read(c, 'none', (crm) => crm.matchesForProperty(c.req.param('id')))),
   );
 
-  api.post('/visits', async (c) =>
-    c.json(crmFor(c).scheduleVisit(await body(c, s.visitInput)), 201),
-  );
-  api.post('/visits/:id/reschedule', async (c) =>
-    c.json(crmFor(c).rescheduleVisit(c.req.param('id'), (await body(c, s.visitTime)).at)),
-  );
-  api.post('/visits/:id/close', async (c) =>
-    c.json(crmFor(c).closeVisit(c.req.param('id'), await body(c, s.visitOutcome))),
-  );
+  api.post('/visits', async (c) => {
+    const input = await body(c, s.visitInput);
+    return c.json(await write(c, (crm) => crm.scheduleVisit(input)), 201);
+  });
+  api.post('/visits/:id/reschedule', async (c) => {
+    const { at } = await body(c, s.visitTime);
+    return c.json(await write(c, (crm) => crm.rescheduleVisit(c.req.param('id'), at)));
+  });
+  api.post('/visits/:id/close', async (c) => {
+    const input = await body(c, s.visitOutcome);
+    return c.json(await write(c, (crm) => crm.closeVisit(c.req.param('id'), input)));
+  });
 
-  api.post('/follow-ups', async (c) =>
-    c.json(crmFor(c).createFollowUp(await body(c, s.followUpInput)), 201),
+  api.post('/follow-ups', async (c) => {
+    const input = await body(c, s.followUpInput);
+    return c.json(await write(c, (crm) => crm.createFollowUp(input)), 201);
+  });
+  api.post('/follow-ups/:id/complete', async (c) =>
+    c.json(await write(c, (crm) => crm.completeFollowUp(c.req.param('id')))),
   );
-  api.post('/follow-ups/:id/complete', (c) =>
-    c.json(crmFor(c).completeFollowUp(c.req.param('id'))),
+  api.post('/follow-ups/:id/snooze', async (c) =>
+    c.json(await write(c, (crm) => crm.snoozeFollowUp(c.req.param('id')))),
   );
-  api.post('/follow-ups/:id/snooze', (c) => c.json(crmFor(c).snoozeFollowUp(c.req.param('id'))));
 
   return api;
 }

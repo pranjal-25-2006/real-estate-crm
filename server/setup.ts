@@ -1,14 +1,29 @@
 import { createSeed } from '../shared/seed.ts';
 import { Auth } from './auth.ts';
-import { SqliteStore } from './sqlite.ts';
+import { PostgresDatabase } from './postgres.ts';
+import { connect } from './sql.ts';
 
-export const DEMO_PASSWORD = process.env.DEMO_PASSWORD ?? 'plotline-demo';
+function databaseUrl() {
+  const url = process.env.DATABASE_URL;
+  if (url) return url;
+  console.error(
+    'DATABASE_URL is not set. Copy .env.example to .env and paste your Neon connection string.',
+  );
+  process.exit(1);
+}
 
-/** Opens the database, and fills it with demo data and accounts the first time. */
-export function open() {
-  const store = new SqliteStore(process.env.DB_PATH ?? 'data/plotline.db');
-  const auth = new Auth(store.db, { secureCookie: process.env.SECURE_COOKIE === '1' });
-  if (store.isEmpty) store.load(createSeed(Date.now()));
-  if (auth.isEmpty) auth.addDemoUsers(store.all('agents'), DEMO_PASSWORD);
-  return { store, auth };
+/** Connects, creates any missing tables, and adds demo data and accounts the first time. */
+export async function open({ erase = false } = {}) {
+  const sql = connect(databaseUrl());
+  if (erase) await sql.script('DROP SCHEMA IF EXISTS plotline CASCADE');
+  const db = new PostgresDatabase(sql);
+  const auth = new Auth(sql, { secureCookie: process.env.SECURE_COOKIE === '1' });
+  await db.migrate();
+  if (await db.isEmpty()) await db.load(createSeed(Date.now()));
+  if (await auth.isEmpty())
+    await auth.addDemoUsers(
+      await db.read('none', (store) => store.all('agents')),
+      process.env.DEMO_PASSWORD || 'plotline-demo',
+    );
+  return { sql, db, auth };
 }

@@ -96,9 +96,17 @@ export function CrmProvider(props: { me: Me; signedOut: () => void; children: Re
 
   useEffect(() => {
     refresh().catch((e: Error) => setFailed(e.message));
-    // Keep "overdue" honest, and pick up colleagues' changes, while the tab stays open.
-    const timer = setInterval(() => refresh().catch(() => {}), 60_000);
-    return () => clearInterval(timer);
+    // Keep "overdue" honest while the tab stays open. New data is fetched when someone comes
+    // back to the tab, not on a timer, so an unattended screen lets the database sleep.
+    const timer = setInterval(() => setNow(Date.now()), 60_000);
+    const back = () => {
+      if (document.visibilityState === 'visible') refresh().catch(() => {});
+    };
+    document.addEventListener('visibilitychange', back);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', back);
+    };
   }, [refresh]);
 
   useEffect(() => {
