@@ -11,6 +11,14 @@ export function sendError(error: Error, c: Context) {
   return c.json({ error: 'Something went wrong. Nothing was changed.' }, 500);
 }
 
+export const parse = <T extends z.ZodType>(schema: T, value: unknown): z.infer<T> => {
+  const result = schema.safeParse(value);
+  if (!result.success) throw new DomainError(400, result.error.issues[0].message);
+  return result.data;
+};
+export const body = async <T extends z.ZodType>(c: Context, schema: T) =>
+  parse(schema, await c.req.json().catch(() => undefined));
+
 /**
  * The HTTP API. Hono speaks plain Request/Response, so the Node server and the
  * browser-only demo run this same function.
@@ -27,14 +35,6 @@ export function createApi(
   const write = <T>(c: Context, work: (crm: CrmService) => T) =>
     db.write((store) => work(new CrmService(store, now, viewerOf?.(c))));
 
-  const parse = <T extends z.ZodType>(schema: T, value: unknown): z.infer<T> => {
-    const result = schema.safeParse(value);
-    if (!result.success) throw new DomainError(400, result.error.issues[0].message);
-    return result.data;
-  };
-  const body = async <T extends z.ZodType>(c: Context, schema: T) =>
-    parse(schema, await c.req.json().catch(() => undefined));
-
   api.onError(sendError);
   api.notFound((c) => c.json({ error: 'No such endpoint.' }, 404));
 
@@ -44,6 +44,14 @@ export function createApi(
     return c.json(await read(c, 'contacts', (crm) => crm.analytics(q.days, q.agentId || null)));
   });
 
+  api.get('/recent', async (c) =>
+    c.json(await read(c, 'recent', (crm) => crm.recent(c.req.query('agentId') || null))),
+  );
+
+  api.post('/leads/import', async (c) => {
+    const { rows, agentId } = await body(c, s.importInput);
+    return c.json(await write(c, (crm) => crm.importLeads(rows, agentId)));
+  });
   api.post('/leads', async (c) => {
     const input = await body(c, s.leadInput);
     return c.json(await write(c, (crm) => crm.createLead(input)), 201);
@@ -102,6 +110,23 @@ export function createApi(
     return c.json(await write(c, (crm) => crm.closeVisit(c.req.param('id'), input)));
   });
 
+  api.post('/payments/:id/receive', async (c) => {
+    const input = await body(c, s.paymentInput);
+    return c.json(await write(c, (crm) => crm.receivePayment(c.req.param('id'), input)));
+  });
+  api.post('/payments/:id/undo', async (c) =>
+    c.json(await write(c, (crm) => crm.undoPayment(c.req.param('id')))),
+  );
+
+  api.post('/agents', async (c) => {
+    const { name } = await body(c, s.agentInput);
+    return c.json(await write(c, (crm) => crm.addAgent(name)), 201);
+  });
+  api.post('/agents/:id/retire', async (c) => {
+    const { to } = await body(c, s.handoverInput);
+    return c.json(await write(c, (crm) => crm.retireAgent(c.req.param('id'), to)));
+  });
+
   api.post('/follow-ups', async (c) => {
     const input = await body(c, s.followUpInput);
     return c.json(await write(c, (crm) => crm.createFollowUp(input)), 201);
@@ -113,5 +138,20 @@ export function createApi(
     c.json(await write(c, (crm) => crm.snoozeFollowUp(c.req.param('id')))),
   );
 
+  return api;
+}
+
+/** The two things a stranger on the agency's website may do. */
+export function createPublicApi(db: Database, now: () => number = Date.now) {
+  const api = new Hono().basePath('/api/public');
+  api.onError(sendError);
+  api.get('/listings', async (c) =>
+    c.json(await db.read('none', (store) => new CrmService(store, now).listings())),
+  );
+  api.post('/enquiries', async (c) => {
+    const input = await body(c, s.enquiryInput);
+    await db.write((store) => new CrmService(store, now).enquire(input));
+    return c.json({ ok: true }, 201);
+  });
   return api;
 }

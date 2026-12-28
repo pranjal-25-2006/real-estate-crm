@@ -44,12 +44,17 @@ export type Channel = (typeof CHANNELS)[number];
 export const VISIT_STATUSES = ['Scheduled', 'Done', 'No-show', 'Cancelled'] as const;
 export type VisitStatus = (typeof VISIT_STATUSES)[number];
 
-export type ActivityKind = 'created' | 'stage' | 'visit' | 'follow-up' | 'note' | Channel;
+export const PAYMENT_MODES = ['Bank transfer', 'Cheque', 'Home loan', 'UPI'] as const;
+export type PaymentMode = (typeof PAYMENT_MODES)[number];
+
+export type ActivityKind = 'created' | 'stage' | 'visit' | 'payment' | 'note' | Channel;
 
 /** All timestamps are ISO 8601 strings in UTC. All money is whole rupees. */
 export interface Agent {
   id: string;
   name: string;
+  /** People who left keep their history but get no new work. */
+  active: boolean;
 }
 
 export interface Project {
@@ -120,6 +125,18 @@ export interface FollowUp {
   doneAt: string | null;
 }
 
+/** One instalment of a booking's price. */
+export interface Payment {
+  id: string;
+  leadId: string;
+  label: string;
+  amount: number;
+  dueAt: string;
+  paidAt: string | null;
+  mode: PaymentMode | null;
+  reference: string;
+}
+
 export interface Activity {
   id: string;
   leadId: string;
@@ -135,6 +152,7 @@ export interface Tables {
   leads: Lead;
   visits: Visit;
   followUps: FollowUp;
+  payments: Payment;
   activities: Activity;
 }
 export type TableName = keyof Tables;
@@ -161,6 +179,7 @@ export interface Snapshot {
   leads: ScoredLead[];
   visits: Visit[];
   followUps: FollowUp[];
+  payments: Payment[];
 }
 
 export interface Kpi {
@@ -169,14 +188,21 @@ export interface Kpi {
 }
 export interface Analytics {
   days: number;
+  /** Twelve equal slices of the period, oldest first. */
+  trend: { leads: number; visits: number; bookings: number; value: number }[];
   kpis: { leads: Kpi; visits: Kpi; bookings: Kpi; value: Kpi };
   medianFirstContactHours: number | null;
   averageDaysToBook: number | null;
   funnel: { stage: Stage; count: number }[];
-  months: { month: string; value: number; bookings: number }[];
+  /** `open` is what the open leads were worth at the end of the month, at top budget. */
+  months: { month: string; value: number; bookings: number; leads: number; open: number }[];
   sources: { source: Source; leads: number; booked: number }[];
   agents: { agentId: string; leads: number; visits: number; bookings: number; value: number }[];
   lostReasons: { reason: LostReason; count: number }[];
+  /** New leads by weekday (Monday first) and two-hour slot (midnight first). */
+  arrivals: number[][];
+  /** Open buyers who want each area, beside what is left to sell there. */
+  demand: { locality: string; buyers: number; available: number }[];
   inventory: { status: PropertyStatus; count: number; value: number }[];
 }
 
@@ -186,4 +212,24 @@ export interface Viewer {
 }
 export interface Me extends Viewer {
   name: string;
+}
+
+/** What anyone may see without signing in. */
+export interface Listing {
+  name: string;
+  locality: string;
+  type: PropertyType;
+  available: number;
+  from: number;
+  sizes: number[];
+}
+export interface ImportResult {
+  added: number;
+  skipped: { row: number; name: string; reason: string }[];
+}
+export interface Member {
+  agentId: string | null;
+  name: string;
+  email: string;
+  role: 'manager' | 'agent';
 }

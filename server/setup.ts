@@ -1,4 +1,5 @@
 import { createSeed } from '../shared/seed.ts';
+import { CrmService } from '../shared/service.ts';
 import { Auth } from './auth.ts';
 import { PostgresDatabase } from './postgres.ts';
 import { connect } from './sql.ts';
@@ -20,6 +21,7 @@ export async function open({ erase = false } = {}) {
   const auth = new Auth(sql, { secureCookie: process.env.SECURE_COOKIE === '1' });
   await db.migrate();
   if (await db.isEmpty()) await db.load(createSeed(Date.now()));
+  await db.write((store) => new CrmService(store).addMissingPlans());
   if (await auth.isEmpty())
     await auth.addDemoUsers(
       await db.read('none', (store) => store.all('agents')),

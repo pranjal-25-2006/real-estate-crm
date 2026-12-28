@@ -39,6 +39,9 @@ describe('sign-in and permissions', () => {
   };
   const session = async (who: string) => (await login(who)).cookie.split(';')[0];
 
+  const session2 = async (who: string, password: string) =>
+    (await login(who, password)).cookie.split(';')[0];
+
   it('keeps every endpoint closed without a session', async () => {
     for (const [method, path] of [
       ['GET', '/snapshot'],
@@ -91,6 +94,55 @@ describe('sign-in and permissions', () => {
       await call('GET', '/snapshot', await session('manager'))
     ).json()) as Snapshot;
     expect(all.leads.length).toBe((await db.read('none', (s) => s.all('leads'))).length);
+  });
+
+  it('lets a manager add someone, reset their password and close their account', async () => {
+    const boss = await session('manager');
+    const person = { name: 'Tara Joshi', email: 'Tara@plotline.test', password: 'first-password' };
+    expect((await call('POST', '/team', await session('kabir'), person)).status).toBe(403);
+    expect((await call('POST', '/team', boss, { ...person, password: 'short' })).status).toBe(400);
+    const made = await call('POST', '/team', boss, person);
+    expect(made.status).toBe(201);
+    expect((await call('POST', '/team', boss, person)).status).toBe(409);
+    const { id } = (await made.json()) as { id: string };
+
+    const first = await login('tara', 'first-password');
+    expect(first.status).toBe(200);
+    const old = first.cookie.split(';')[0];
+    const reset = { password: 'second-password' };
+    expect((await call('POST', `/team/${id}/password`, boss, reset)).status).toBe(200);
+    expect((await call('GET', '/me', old)).status).toBe(401);
+    expect((await login('tara', 'first-password')).status).toBe(401);
+    const cookie = await session2('tara', 'second-password');
+
+    const change = { current: 'second-password', next: 'third-password' };
+    expect((await call('POST', '/password', cookie, { ...change, current: 'no' })).status).toBe(
+      400,
+    );
+    expect((await call('POST', '/password', cookie, change)).status).toBe(200);
+    const latest = await session2('tara', 'third-password');
+
+    expect((await call('POST', `/agents/${id}/retire`, boss, { to: 'ag_1' })).status).toBe(200);
+    expect((await call('GET', '/me', latest)).status).toBe(401);
+    expect((await login('tara', 'third-password')).status).toBe(401);
+  });
+
+  it('takes enquiries from strangers, but not a flood of them', async () => {
+    const enquiry = (n: number) =>
+      call('POST', '/public/enquiries', '', {
+        name: 'Stranger',
+        phone: String(5000000000 + n),
+        email: '',
+        type: 'Plot',
+        bhk: null,
+        budgetMax: 9000000,
+        localities: [],
+        timeline: 'Immediate',
+      });
+    for (let i = 0; i < 20; i++) expect((await enquiry(i)).status).toBe(201);
+    expect((await enquiry(20)).status).toBe(429);
+    now += 11 * 60_000;
+    expect((await enquiry(21)).status).toBe(201);
   });
 
   it('stops agents touching other people’s records or the inventory', async () => {

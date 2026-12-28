@@ -11,6 +11,10 @@ export const startOfDay = (t: number) => Math.floor((t + OFFSET) / DAY) * DAY - 
 export const atHour = (t: number, days: number, hour: number) =>
   startOfDay(t) + days * DAY + hour * HOUR;
 
+/** Weekday on the agency's calendar, 0 for Monday, and the hour on its clock. */
+export const weekdayOf = (t: number) => (Math.floor((t + OFFSET) / DAY) + 3) % 7;
+export const hourOf = (t: number) => Math.floor((t - startOfDay(t)) / HOUR);
+
 /** 'YYYY-MM' on the agency's calendar. */
 export const monthKey = (t: number) => new Date(t + OFFSET).toISOString().slice(0, 7);
 

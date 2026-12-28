@@ -1,5 +1,5 @@
 import { matchLead } from './rules.ts';
-import { atHour, DAY, HOUR, iso } from './time.ts';
+import { atHour, DAY, HOUR, iso, weekdayOf } from './time.ts';
 import {
   LOST_REASONS,
   STAGES,
@@ -39,7 +39,7 @@ export function createSeed(now: number): Dataset {
 
   const data: Dataset = {
     agents: ['Aarohi Kulkarni', 'Kabir Sethi', 'Meher Daruwala', 'Rohan Bhosale'].map(
-      (name, i) => ({ id: `ag_${i + 1}`, name }),
+      (name, i) => ({ id: `ag_${i + 1}`, name, active: true }),
     ),
     projects: [
       { id: 'pr_1', name: 'Neem Court', locality: 'Baner' },
@@ -50,6 +50,7 @@ export function createSeed(now: number): Dataset {
     leads: [],
     visits: [],
     followUps: [],
+    payments: [],
     activities: [],
   };
 
@@ -91,6 +92,13 @@ export function createSeed(now: number): Dataset {
     ['Plot 11, Mahua Greens', 'Plot', null, 2400, 9600000, 'Wagholi'],
     ['Plot 14, Mahua Greens', 'Plot', null, 2750, 11000000, 'Wagholi'],
     ['Plot 21, Mahua Greens', 'Plot', null, 3100, 12400000, 'Wagholi'],
+    ['Plot 27, Mahua Greens', 'Plot', null, 2400, 9900000, 'Wagholi'],
+    ['Plot 32, Mahua Greens', 'Plot', null, 2900, 11700000, 'Wagholi'],
+    ['Villa 12, Orchard Row', 'Villa', 3, 2700, 34000000, 'Wagholi'],
+    ['Villa 14, Orchard Row', 'Villa', 4, 3100, 39500000, 'Wagholi'],
+    ['Plot 12, Riverbend', 'Plot', null, 2300, 10200000, 'Hinjewadi'],
+    ['Office 611, Signal House', 'Office', null, 1450, 20500000, 'Kharadi'],
+    ['Office 702, Signal House', 'Office', null, 980, 14200000, 'Kharadi'],
     ['Plot 3, Riverbend', 'Plot', null, 1800, 8100000, 'Hinjewadi'],
     ['Plot 8, Riverbend', 'Plot', null, 2100, 9450000, 'Hinjewadi'],
     ['Office 302, Signal House', 'Office', null, 1150, 16500000, 'Kharadi'],
@@ -155,8 +163,31 @@ export function createSeed(now: number): Dataset {
     names.add(name);
 
     // The newest leads are the densest, and the last few arrived today.
-    const age = n < 6 ? random() * 0.8 : Math.pow(random(), 1.25) * 360 + 0.8;
-    const created = now - age * DAY;
+    let created = now - random() * 0.8 * DAY;
+    if (n >= 6) {
+      let daysBack = Math.ceil(Math.pow(random(), 1.25) * 360);
+      // People look for homes in the evening and at the weekend.
+      const weekday = weekdayOf(atHour(now, -daysBack, 12));
+      if (weekday < 4 && random() < 0.4) daysBack += weekday + 1 + int(0, 1);
+      const hour = weighted([
+        [8, 2],
+        [9, 5],
+        [10, 9],
+        [11, 11],
+        [12, 8],
+        [13, 5],
+        [14, 5],
+        [15, 6],
+        [16, 7],
+        [17, 8],
+        [18, 12],
+        [19, 15],
+        [20, 14],
+        [21, 9],
+      ]);
+      created = atHour(now, -daysBack, hour) + int(0, 59) * 60_000;
+    }
+    const age = (now - created) / DAY;
     const agent = pick(data.agents).id;
     const source = weighted<Source>([
       ['Property portal', 30],
@@ -320,6 +351,43 @@ export function createSeed(now: number): Dataset {
       log(lead.id, 'stage', `Lost: ${lead.lostReason.toLowerCase()}`, t);
     }
     data.leads.push(lead);
+  }
+
+  // ---- instalments: nearly everything due has been paid, a few are late
+  const plan: [string, number, number][] = [
+    ['On booking', 0.1, 0],
+    ['On agreement', 0.2, 30],
+    ['Structure complete', 0.3, 120],
+    ['Finishing complete', 0.3, 240],
+    ['On possession', 0.1, 365],
+  ];
+  for (const lead of data.leads) {
+    if (!lead.bookedAt) continue;
+    let left = lead.dealValue!;
+    let behind = false;
+    plan.forEach(([label, share, days], i) => {
+      const amount =
+        i === plan.length - 1 ? left : Math.round((lead.dealValue! * share) / 1000) * 1000;
+      left -= amount;
+      const due = Date.parse(lead.bookedAt!) + days * DAY;
+      const paid = due + (i ? int(-6, 9) : 0) * DAY;
+      if (paid > now || (i && random() < 0.07)) behind = true;
+      data.payments.push({
+        id: id('y'),
+        leadId: lead.id,
+        label,
+        amount,
+        dueAt: iso(due),
+        paidAt: behind ? null : iso(paid),
+        mode: behind
+          ? null
+          : i
+            ? pick(['Bank transfer', 'Home loan', 'Home loan'] as const)
+            : pick(['Cheque', 'UPI', 'Bank transfer'] as const),
+        reference: '',
+      });
+      if (!behind) log(lead.id, 'payment', `Paid “${label}”`, paid);
+    });
   }
 
   // ---- a few units on hold, so the stack shows every state

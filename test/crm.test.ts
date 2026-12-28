@@ -1,12 +1,21 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { Sql } from '../server/sql.ts';
-import { createApi } from '../shared/api.ts';
+import { createApi, createPublicApi } from '../shared/api.ts';
 import { matchLead } from '../shared/rules.ts';
 import { createSeed } from '../shared/seed.ts';
 import { MemoryDatabase, type Database } from '../shared/database.ts';
 import { MemoryStore } from '../shared/store.ts';
 import { DAY, HOUR, iso, startOfDay } from '../shared/time.ts';
-import type { Analytics, FollowUp, Lead, Property, TableName, Visit } from '../shared/types.ts';
+import type {
+  Analytics,
+  FollowUp,
+  Lead,
+  Property,
+  TableName,
+  Visit,
+  ImportResult,
+  Listing,
+} from '../shared/types.ts';
 import { freshDatabase, openTestSql } from './postgres.ts';
 
 /** Row order is not part of the contract, so compare lists by id. */
@@ -237,6 +246,95 @@ describe.each(engines)('CRM on %s', (engine) => {
     }
   });
 
+  it('plans payments that add up to the price, and guards money already received', async () => {
+    const { id } = await addLead();
+    const unit = await freeUnit();
+    await call('POST', `/leads/${id}/move`, {
+      stage: 'Booked',
+      propertyId: unit.id,
+      dealValue: 12345678,
+    });
+    const plan = (await all('payments')).filter((p) => p.leadId === id);
+    expect(plan).toHaveLength(5);
+    expect(plan.reduce((n, p) => n + p.amount, 0)).toBe(12345678);
+
+    const pay = { mode: 'UPI', reference: 'T1' };
+    expect((await call('POST', `/payments/${plan[0].id}/receive`, pay)).status).toBe(200);
+    expect((await call('POST', `/payments/${plan[0].id}/receive`, pay)).status).toBe(409);
+    expect((await call('POST', `/leads/${id}/move`, { stage: 'Negotiation' })).status).toBe(409);
+    expect((await call('POST', `/payments/${plan[0].id}/undo`)).status).toBe(200);
+    expect((await call('POST', `/leads/${id}/move`, { stage: 'Negotiation' })).status).toBe(200);
+    expect((await all('payments')).some((p) => p.leadId === id)).toBe(false);
+  });
+
+  it('imports good rows and explains the rest', async () => {
+    const { agentId: _, ...row } = input;
+    const { body } = await call<ImportResult>('POST', '/leads/import', {
+      rows: [
+        { ...row, name: 'Row One', phone: '5000000011' },
+        { ...row, name: 'Row Two', phone: '5000000011' },
+        { ...row, name: 'Row Three', phone: 'x' },
+        null,
+        { ...row, name: 'Row Five', phone: '5000000015' },
+      ],
+    });
+    expect(body.added).toBe(2);
+    expect(body.skipped.map((s) => s.row)).toEqual([2, 3, 4]);
+    expect(body.skipped[0].reason).toContain('Row One');
+    const names = (await all('leads')).map((l) => l.name);
+    expect(names).toContain('Row Five');
+    expect(names).not.toContain('Row Two');
+  });
+
+  it('hands a leaving agent’s open leads to a colleague and gives them no more', async () => {
+    const { id } = await addLead();
+    expect((await call('POST', '/agents/ag_1/retire', { to: 'ag_1' })).status).toBe(400);
+    expect((await call('POST', '/agents/ag_1/retire', { to: 'ag_2' })).status).toBe(200);
+    expect((await lead(id)).agentId).toBe('ag_2');
+    const open = (await all('leads')).filter((l) => l.stage !== 'Booked' && l.stage !== 'Lost');
+    expect(open.some((l) => l.agentId === 'ag_1')).toBe(false);
+    expect((await call('POST', '/leads', { ...input, phone: '5000000002' })).status).toBe(409);
+  });
+
+  it('turns a website enquiry into a lead for the least busy agent', async () => {
+    const site = createPublicApi(db, () => now);
+    const send = (extra = {}) => {
+      const { source: _s, agentId: _a, budgetMin: _b, ...rest } = input;
+      return site.request('/api/public/enquiries', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ...rest, message: 'Is parking included?', ...extra }),
+      });
+    };
+    const load = Map.groupBy(
+      (await all('leads')).filter((l) => l.stage !== 'Booked' && l.stage !== 'Lost'),
+      (l) => l.agentId,
+    );
+    const least = Math.min(...[...load.values()].map((l) => l.length));
+    expect((await send()).status).toBe(201);
+    const made = (await all('leads')).find((l) => l.phone === input.phone)!;
+    expect(made.source).toBe('Website');
+    expect(load.get(made.agentId)!.length).toBe(least);
+
+    // The same person again: same answer to them, a call back for us, no second lead.
+    const again = await send({ name: 'Somebody Else' });
+    expect(await again.json()).toEqual({ ok: true });
+    expect((await all('leads')).filter((l) => l.phone === input.phone)).toHaveLength(1);
+    expect((await all('followUps')).filter((f) => f.leadId === made.id)).toHaveLength(2);
+
+    await send({ phone: '5000000099', website: 'spam.example' });
+    expect((await all('leads')).some((l) => l.phone === '5000000099')).toBe(false);
+  });
+
+  it('shows strangers what is on sale, and nothing about people', async () => {
+    const res = await createPublicApi(db, () => now).request('/api/public/listings');
+    const text = await res.text();
+    const count = (JSON.parse(text) as Listing[]).reduce((n, l) => n + l.available, 0);
+    const units = (await all('properties')).filter((p) => p.status === 'Available');
+    expect(count).toBe(units.length);
+    for (const l of (await all('leads')).slice(0, 20)) expect(text).not.toContain(l.name);
+  });
+
   it('counts analytics that add up', async () => {
     const before = (await call<Analytics>('GET', '/analytics?days=30')).body;
     const { id } = await addLead();
@@ -249,6 +347,10 @@ describe.each(engines)('CRM on %s', (engine) => {
     expect(after.funnel[0].count).toBe(after.kpis.leads.now);
     expect(after.sources.reduce((n, s) => n + s.leads, 0)).toBe(after.kpis.leads.now);
     expect(after.agents.reduce((n, a) => n + a.value, 0)).toBe(after.kpis.value.now);
+    const total = (key: 'leads' | 'value') => after.trend.reduce((n, t) => n + t[key], 0);
+    expect(total('leads')).toBe(after.kpis.leads.now);
+    expect(total('value')).toBe(after.kpis.value.now);
+    expect(after.arrivals.flat().reduce((a, b) => a + b, 0)).toBe(after.kpis.leads.now);
     for (let i = 1; i < after.funnel.length; i++)
       expect(after.funnel[i].count).toBeLessThanOrEqual(after.funnel[i - 1].count);
   });

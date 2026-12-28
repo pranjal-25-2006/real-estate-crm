@@ -6,6 +6,8 @@ CREATE TABLE IF NOT EXISTS plotline.agents (
   name text NOT NULL
 );
 
+ALTER TABLE plotline.agents ADD COLUMN IF NOT EXISTS active boolean NOT NULL DEFAULT true;
+
 CREATE TABLE IF NOT EXISTS plotline.projects (
   id text PRIMARY KEY,
   name text NOT NULL,
@@ -77,6 +79,18 @@ CREATE TABLE IF NOT EXISTS plotline.follow_ups (
   done_at timestamptz
 );
 
+CREATE TABLE IF NOT EXISTS plotline.payments (
+  id text PRIMARY KEY,
+  lead_id text NOT NULL REFERENCES plotline.leads ON DELETE CASCADE,
+  label text NOT NULL,
+  amount bigint NOT NULL CHECK (amount > 0),
+  due_at timestamptz NOT NULL,
+  paid_at timestamptz,
+  mode text,
+  reference text NOT NULL,
+  CHECK ((paid_at IS NULL) = (mode IS NULL))
+);
+
 CREATE TABLE IF NOT EXISTS plotline.activities (
   id text PRIMARY KEY,
   lead_id text NOT NULL REFERENCES plotline.leads ON DELETE CASCADE,
@@ -87,6 +101,8 @@ CREATE TABLE IF NOT EXISTS plotline.activities (
 
 CREATE INDEX IF NOT EXISTS visits_by_lead ON plotline.visits (lead_id);
 CREATE INDEX IF NOT EXISTS follow_ups_by_lead ON plotline.follow_ups (lead_id);
+CREATE INDEX IF NOT EXISTS payments_by_lead ON plotline.payments (lead_id);
+CREATE INDEX IF NOT EXISTS activities_by_time ON plotline.activities (at DESC);
 CREATE INDEX IF NOT EXISTS activities_by_lead ON plotline.activities (lead_id, at);
 
 CREATE TABLE IF NOT EXISTS plotline.users (

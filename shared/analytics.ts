@@ -1,6 +1,6 @@
 import { isContact } from './rules.ts';
 import type { Store } from './store.ts';
-import { DAY, HOUR, monthKey } from './time.ts';
+import { DAY, HOUR, hourOf, monthKey, weekdayOf } from './time.ts';
 import {
   LOST_REASONS,
   PROPERTY_STATUSES,
@@ -53,15 +53,39 @@ export function computeAnalytics(
     if (t < (firstContact.get(a.leadId) ?? Infinity)) firstContact.set(a.leadId, t);
   }
 
+  const slice = (at: string) =>
+    Math.min(11, Math.floor(((Date.parse(at) - from) / (days * DAY)) * 12));
+  const trend = Array.from({ length: 12 }, () => ({ leads: 0, visits: 0, bookings: 0, value: 0 }));
+  for (const l of cohort) trend[slice(l.createdAt)].leads++;
+  for (const v of recentVisits) trend[slice(v.at)].visits++;
+  for (const l of recentBookings) {
+    trend[slice(l.bookedAt!)].bookings++;
+    trend[slice(l.bookedAt!)].value += l.dealValue ?? 0;
+  }
+
+  const arrivals = Array.from({ length: 7 }, () => Array<number>(12).fill(0));
+  for (const l of cohort) {
+    const t = Date.parse(l.createdAt);
+    arrivals[weekdayOf(t)][hourOf(t) >> 1]++;
+  }
+
+  const isClosed = (l: (typeof leads)[number]) => l.stage === 'Booked' || l.stage === 'Lost';
   const months: Analytics['months'] = [];
   const [year, month] = monthKey(now).split('-').map(Number);
   for (let back = 11; back >= 0; back--) {
     const key = new Date(Date.UTC(year, month - 1 - back, 1)).toISOString().slice(0, 7);
+    const openThen = leads.filter(
+      (l) =>
+        monthKey(Date.parse(l.createdAt)) <= key &&
+        !(isClosed(l) && monthKey(Date.parse(l.stageAt)) <= key),
+    );
     const rows = booked.filter((l) => monthKey(Date.parse(l.bookedAt!)) === key);
     months.push({
       month: key,
       value: sum(rows.map((l) => l.dealValue ?? 0)),
       bookings: rows.length,
+      leads: leads.filter((l) => monthKey(Date.parse(l.createdAt)) === key).length,
+      open: sum(openThen.map((l) => l.budgetMax)),
     });
   }
 
@@ -72,6 +96,8 @@ export function computeAnalytics(
 
   return {
     days,
+    trend,
+    arrivals,
     kpis: {
       leads: compare(
         leads,
@@ -127,6 +153,14 @@ export function computeAnalytics(
       reason,
       count: cohort.filter((l) => l.stage === 'Lost' && l.lostReason === reason).length,
     })).sort((a, b) => b.count - a.count),
+    demand: [...new Set(properties.map((p) => p.locality))]
+      .map((locality) => ({
+        locality,
+        buyers: leads.filter((l) => !isClosed(l) && l.localities.includes(locality)).length,
+        available: properties.filter((p) => p.locality === locality && p.status === 'Available')
+          .length,
+      }))
+      .sort((a, b) => b.buyers - a.buyers),
     inventory: PROPERTY_STATUSES.map((status) => {
       const rows = properties.filter((p) => p.status === status);
       return { status, count: rows.length, value: sum(rows.map((p) => p.price)) };

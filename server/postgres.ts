@@ -40,6 +40,17 @@ class WorkingCopy extends MemoryStore {
     this.changed.get(table)!.delete(id);
     this.removed.get(table)!.add(id);
   }
+  transaction<T>(fn: () => T): T {
+    const { changed, removed } = this;
+    this.changed = new Map([...changed].map(([t, rows]) => [t, new Map(rows)]));
+    this.removed = new Map([...removed].map(([t, ids]) => [t, new Set(ids)]));
+    try {
+      return super.transaction(fn);
+    } catch (error) {
+      Object.assign(this, { changed, removed });
+      throw error;
+    }
+  }
 }
 
 export class PostgresDatabase implements Database {
@@ -102,6 +113,8 @@ async function fetchAll(sql: Pick<Sql, 'query'>, activities: Activities) {
       `(SELECT DISTINCT ON (lead_id) * FROM plotline.activities
         WHERE kind = ANY($1) ORDER BY lead_id, at ${order}, id)`;
     log = `${pick('ASC')} UNION ${pick('DESC')}`;
+  } else if (activities === 'recent') {
+    log = 'SELECT * FROM plotline.activities ORDER BY at DESC LIMIT 400';
   } else if (activities !== 'none') {
     params.push(activities.leadId);
     log = 'SELECT * FROM plotline.activities WHERE lead_id = $1';

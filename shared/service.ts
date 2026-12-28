@@ -1,15 +1,29 @@
 import { computeAnalytics } from './analytics.ts';
 import { isContact, matchLead, scoreLead } from './rules.ts';
-import type { FollowUpInput, LeadInput, MoveInput, PropertyInput, VisitInput } from './schemas.ts';
+import {
+  leadInput,
+  type EnquiryInput,
+  type FollowUpInput,
+  type LeadInput,
+  type MoveInput,
+  type PaymentInput,
+  type PropertyInput,
+  type VisitInput,
+} from './schemas.ts';
 import type { Store } from './store.ts';
 import { atHour, DAY, HOUR, iso } from './time.ts';
 import {
   STAGES,
+  type Activity,
   type ActivityKind,
+  type Agent,
   type Channel,
   type FollowUp,
+  type ImportResult,
   type Lead,
+  type Listing,
   type Match,
+  type Payment,
   type Property,
   type ScoredLead,
   type Snapshot,
@@ -36,8 +50,17 @@ const SINGULAR: Record<TableName, string> = {
   leads: 'lead',
   visits: 'visit',
   followUps: 'follow-up',
+  payments: 'payment',
   activities: 'activity',
 };
+/** Share of the price, and days after booking, for each instalment of the standard plan. */
+const PAYMENT_PLAN: [label: string, share: number, days: number][] = [
+  ['On booking', 0.1, 0],
+  ['On agreement', 0.2, 30],
+  ['Structure complete', 0.3, 120],
+  ['Finishing complete', 0.3, 240],
+  ['On possession', 0.1, 365],
+];
 const digits = (phone: string) => phone.replace(/\D/g, '').slice(-10);
 const isOpen = (lead: Lead) => lead.stage !== 'Booked' && lead.stage !== 'Lost';
 
@@ -69,6 +92,7 @@ export class CrmService {
       leads: this.scored(),
       visits: this.store.all('visits').filter((v) => this.mine(v)),
       followUps: this.store.all('followUps').filter((f) => this.mine(f)),
+      payments: this.store.all('payments').filter((p) => this.canSee('payments', p)),
     };
   }
 
@@ -96,6 +120,19 @@ export class CrmService {
       .all('activities')
       .filter((a) => a.leadId === leadId)
       .sort((a, b) => b.at.localeCompare(a.at));
+  }
+
+  /** What the team has been doing lately, newest first. */
+  recent(agentId: string | null): Activity[] {
+    const leads = new Map(this.store.all('leads').map((l) => [l.id, l]));
+    return this.store
+      .all('activities')
+      .filter((a) => {
+        const lead = leads.get(a.leadId);
+        return lead && this.mine(lead) && (!agentId || lead.agentId === agentId);
+      })
+      .sort((a, b) => b.at.localeCompare(a.at))
+      .slice(0, 8);
   }
 
   matchesForLead(leadId: string): Match[] {
@@ -134,7 +171,7 @@ export class CrmService {
 
   createLead(input: LeadInput): Lead {
     return this.store.transaction(() => {
-      this.need('agents', input.agentId);
+      this.worker(input.agentId);
       if (!this.mine(input)) this.managerOnly('give a lead to someone else');
       this.rejectDuplicate(input.phone);
       const at = iso(this.now());
@@ -157,28 +194,52 @@ export class CrmService {
     });
   }
 
+  /** Adds what it can and says why it left the rest, so one bad row does not waste the file. */
+  importLeads(rows: unknown[], agentId?: string): ImportResult {
+    return this.store.transaction(() => {
+      if (agentId) this.worker(agentId);
+      const result: ImportResult = { added: 0, skipped: [] };
+      rows.forEach((row, i) => {
+        const owner = this.viewer.agentId ?? agentId ?? this.leastBusy();
+        const input = leadInput.safeParse({ ...(row as object), agentId: owner });
+        const name = String((row as { name?: unknown } | null)?.name ?? '').slice(0, 60);
+        const skip = (reason: string) => result.skipped.push({ row: i + 1, name, reason });
+        if (!input.success) return skip(input.error.issues[0].message);
+        try {
+          this.createLead(input.data);
+          result.added++;
+        } catch (error) {
+          if (!(error instanceof DomainError)) throw error;
+          skip(error.message);
+        }
+      });
+      return result;
+    });
+  }
+
   updateLead(id: string, input: LeadInput): Lead {
     return this.store.transaction(() => {
       const lead = this.need('leads', id);
-      this.need('agents', input.agentId);
+      if (input.agentId !== lead.agentId) this.worker(input.agentId);
       if (input.agentId !== lead.agentId) this.managerOnly('reassign a lead');
       this.rejectDuplicate(input.phone, id);
       const next = { ...lead, ...input };
       this.store.put('leads', next);
-      if (input.agentId !== lead.agentId) {
-        // A new owner takes over the open work too, or it would sit on the old agent's list.
-        for (const f of this.store.all('followUps'))
-          if (f.leadId === id && !f.doneAt)
-            this.store.put('followUps', { ...f, agentId: input.agentId });
-        for (const v of this.store.all('visits'))
-          if (v.leadId === id && v.status === 'Scheduled') {
-            this.rejectClash(input.agentId, v.at, v.id);
-            this.store.put('visits', { ...v, agentId: input.agentId });
-          }
-        this.log(id, 'note', `Reassigned to ${this.need('agents', input.agentId).name}`);
-      }
+      if (input.agentId !== lead.agentId) this.handOver(id, input.agentId);
       return next;
     });
+  }
+
+  /** A new owner takes over the open work too, or it would sit on the old agent's list. */
+  private handOver(id: string, agentId: string) {
+    for (const f of this.store.all('followUps'))
+      if (f.leadId === id && !f.doneAt) this.store.put('followUps', { ...f, agentId: agentId });
+    for (const v of this.store.all('visits'))
+      if (v.leadId === id && v.status === 'Scheduled') {
+        this.rejectClash(agentId, v.at, v.id);
+        this.store.put('visits', { ...v, agentId: agentId });
+      }
+    this.log(id, 'note', `Reassigned to ${this.need('agents', agentId).name}`);
   }
 
   deleteLead(id: string) {
@@ -187,7 +248,7 @@ export class CrmService {
       const lead = this.need('leads', id);
       if (lead.stage === 'Booked')
         throw new DomainError(409, 'Move this lead out of Booked before deleting it.');
-      for (const table of ['visits', 'followUps', 'activities'] as const)
+      for (const table of ['visits', 'followUps', 'payments', 'activities'] as const)
         for (const row of this.store.all(table))
           if (row.leadId === id) this.store.remove(table, row.id);
       this.store.remove('leads', id);
@@ -205,6 +266,13 @@ export class CrmService {
         const unit = this.need('properties', lead.propertyId!);
         if (unit.status === 'Sold')
           throw new DomainError(409, `${unit.code} is already sold, so this booking is final.`);
+        const plan = this.store.all('payments').filter((p) => p.leadId === id);
+        if (plan.some((p) => p.paidAt))
+          throw new DomainError(
+            409,
+            'Money has been received for this booking. Undo those payments once refunded, then cancel.',
+          );
+        for (const p of plan) this.store.remove('payments', p.id);
         this.store.put('properties', { ...unit, status: 'Available' });
         Object.assign(next, { propertyId: null, dealValue: null, bookedAt: null, furthest: 4 });
       }
@@ -230,6 +298,7 @@ export class CrmService {
 
       this.store.put('leads', next);
       this.log(id, 'stage', text);
+      if (next.stage === 'Booked') this.planPayments(next);
       if (!isOpen(next)) this.closeOpenWork(id);
       return next;
     });
@@ -242,6 +311,152 @@ export class CrmService {
     for (const v of this.store.all('visits'))
       if (v.leadId === leadId && v.status === 'Scheduled')
         this.store.put('visits', { ...v, status: 'Cancelled', feedback: 'Lead closed' });
+  }
+
+  // ---- payments
+
+  private planPayments(lead: Lead) {
+    const start = Date.parse(lead.bookedAt!);
+    let left = lead.dealValue!;
+    PAYMENT_PLAN.forEach(([label, share, days], i) => {
+      // The last instalment takes the rounding, so the plan always adds up to the price.
+      const last = i === PAYMENT_PLAN.length - 1;
+      const amount = last ? left : Math.round((lead.dealValue! * share) / 1000) * 1000;
+      left -= amount;
+      this.store.put('payments', {
+        id: this.id('y'),
+        leadId: lead.id,
+        label,
+        amount,
+        dueAt: iso(start + days * DAY),
+        paidAt: null,
+        mode: null,
+        reference: '',
+      });
+    });
+  }
+
+  /** Gives bookings made before payment plans existed a plan of their own. */
+  addMissingPlans() {
+    this.store.transaction(() => {
+      const planned = new Set(this.store.all('payments').map((p) => p.leadId));
+      for (const l of this.store.all('leads'))
+        if (l.stage === 'Booked' && !planned.has(l.id)) this.planPayments(l);
+    });
+  }
+
+  receivePayment(id: string, input: PaymentInput): Payment {
+    return this.store.transaction(() => {
+      const payment = this.need('payments', id);
+      if (payment.paidAt) throw new DomainError(409, 'This payment is already recorded.');
+      const next = { ...payment, ...input, paidAt: iso(this.now()) };
+      this.store.put('payments', next);
+      this.log(payment.leadId, 'payment', `Paid “${payment.label}” by ${input.mode.toLowerCase()}`);
+      return next;
+    });
+  }
+
+  undoPayment(id: string): Payment {
+    this.managerOnly('undo a payment');
+    return this.store.transaction(() => {
+      const payment = this.need('payments', id);
+      if (!payment.paidAt) throw new DomainError(409, 'This payment has not been received.');
+      const next: Payment = { ...payment, paidAt: null, mode: null, reference: '' };
+      this.store.put('payments', next);
+      this.log(payment.leadId, 'payment', `Payment “${payment.label}” was undone`);
+      return next;
+    });
+  }
+
+  // ---- team
+
+  addAgent(name: string): Agent {
+    this.managerOnly('add an agent');
+    return this.store.transaction(() => {
+      const agent = { id: this.id('ag'), name, active: true };
+      this.store.put('agents', agent);
+      return agent;
+    });
+  }
+
+  /** Stops new work for someone who is leaving, and hands their open leads to a colleague. */
+  retireAgent(id: string, to: string): Agent {
+    this.managerOnly('remove an agent');
+    return this.store.transaction(() => {
+      const agent = this.need('agents', id);
+      if (id === to) throw new DomainError(400, 'Choose someone else to take over.');
+      this.worker(to);
+      for (const lead of this.store.all('leads'))
+        if (lead.agentId === id && isOpen(lead)) {
+          this.store.put('leads', { ...lead, agentId: to });
+          this.handOver(lead.id, to);
+        }
+      const next = { ...agent, active: false };
+      this.store.put('agents', next);
+      return next;
+    });
+  }
+
+  private worker(id: string): Agent {
+    const agent = this.need('agents', id);
+    if (!agent.active) throw new DomainError(409, `${agent.name} no longer takes leads.`);
+    return agent;
+  }
+
+  /** New enquiries go to whoever has the fewest open leads. */
+  private leastBusy(): string {
+    const load = new Map(
+      this.store
+        .all('agents')
+        .filter((a) => a.active)
+        .map((a) => [a.id, 0]),
+    );
+    for (const l of this.store.all('leads'))
+      if (isOpen(l) && load.has(l.agentId)) load.set(l.agentId, load.get(l.agentId)! + 1);
+    const [first] = [...load].sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0]));
+    if (!first) throw new DomainError(409, 'There is nobody to give this lead to.');
+    return first[0];
+  }
+
+  // ---- the public website
+
+  listings(): Listing[] {
+    const projects = new Map(this.store.all('projects').map((p) => [p.id, p.name]));
+    const groups = Map.groupBy(
+      this.store.all('properties').filter((p) => p.status === 'Available'),
+      // Single listings are named "Villa 4, Fernhill". The part after the comma is the place.
+      (p) => projects.get(p.projectId ?? '') ?? p.code.split(', ').at(-1)!,
+    );
+    return [...groups].map(([name, units]) => ({
+      name,
+      locality: units[0].locality,
+      type: units[0].type,
+      available: units.length,
+      from: Math.min(...units.map((u) => u.price)),
+      sizes: [...new Set(units.flatMap((u) => u.bhk ?? []))].sort(),
+    }));
+  }
+
+  /** Never says whether the number was already known: this is open to strangers. */
+  enquire({ message, website, ...input }: EnquiryInput) {
+    if (website) return;
+    this.store.transaction(() => {
+      const known = this.store.all('leads').find((l) => digits(l.phone) === digits(input.phone));
+      const said = message ? `: “${message}”` : '';
+      if (known) {
+        this.log(known.id, 'note', `Enquired again on the website${said}`);
+        if (isOpen(known))
+          this.addFollowUp(known, this.now() + HOUR, 'Call', 'Call back: enquired again');
+        return;
+      }
+      const lead = this.createLead({
+        ...input,
+        source: 'Website',
+        budgetMin: 0,
+        agentId: this.leastBusy(),
+      });
+      if (message) this.log(lead.id, 'note', `Wrote${said}`);
+    });
   }
 
   logContact(id: string, kind: Channel | 'note', text: string) {
@@ -449,6 +664,10 @@ export class CrmService {
   /** Another agent's records answer "not found", so their existence is not given away. */
   private canSee(table: TableName, row: Tables[TableName]) {
     if (table === 'leads') return this.mine(row as Lead);
+    if (table === 'payments') {
+      const lead = this.store.get('leads', (row as Payment).leadId);
+      return !!lead && this.mine(lead);
+    }
     if (table === 'visits' || table === 'followUps') return this.mine(row as Visit | FollowUp);
     return true;
   }

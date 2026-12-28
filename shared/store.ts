@@ -17,11 +17,13 @@ export const TABLES: TableName[] = [
   'leads',
   'visits',
   'followUps',
+  'payments',
   'activities',
 ];
 
 export class MemoryStore implements Store {
   private data: Map<TableName, Map<string, unknown>>;
+  private depth = 0;
 
   constructor(
     dataset: Dataset,
@@ -46,13 +48,16 @@ export class MemoryStore implements Store {
   }
   transaction<T>(fn: () => T): T {
     const before = new Map([...this.data].map(([t, rows]) => [t, new Map(rows)]));
+    this.depth++;
     try {
       const result = fn();
-      this.onCommit(this.dump());
+      if (this.depth === 1) this.onCommit(this.dump());
       return result;
     } catch (error) {
       this.data = before;
       throw error;
+    } finally {
+      this.depth--;
     }
   }
   dump(): Dataset {
