@@ -3,6 +3,8 @@
 A CRM for a real estate sales team, from the first enquiry to the last instalment.
 All the people, buildings and prices in it are made up.
 
+**[Try it live](https://plotline-crm-nine.vercel.app)**: pick a person and walk in, no password. The data is wiped and made again each day.
+
 ![The dashboard, with a skyline whose lit windows are sold homes](docs/dashboard.png)
 
 ## What it does
